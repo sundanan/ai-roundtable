@@ -1,8 +1,11 @@
 {
   "name": "ai-roundtable",
-  "version": "1.4.9",
+  "version": "1.4.10",
   "description": "AI 圆桌：一个输入框，把问题同时发给 10 个 AI 网页版（千问/豆包/元宝/智谱/文心/Kimi/DeepSeek/MiniMax/MiMo/StepFun），收集回复并自动汇总",
   "main": "src/main.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "start": "electron . --disable-gpu --in-process-gpu --ozone-platform=x11",
     "test": "node --test",

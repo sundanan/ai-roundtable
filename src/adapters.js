@@ -282,9 +282,9 @@ const ADAPTERS = [
   {
     id: 'stepfun',
     name: 'StepFun',
-    // 阶跃星辰 AI Studio（第 10 家，2026-09-20 新增；登录后 2026-09-22 CDP 校准：
-    // 回复块类名为 Tailwind 无 markdown 字样——div.text-foreground.leading-relaxed；
-    // 输入框 textarea、发送键 [aria-label*=发送] 实测命中。用户已登录）
+    // 阶跃星辰 AI Studio（第 10 家，2026-09-20 新增；2026-09-22 首次 CDP 校准，
+    // 2026-11-26 新版工作台改版后二次校准——responseSelectors 已按新 DOM 重标定；
+    // 输入框 textarea、发送键 [aria-label*=发送] 改版后仍命中。用户已登录）
     url: 'https://studio.stepfun.com/',
     // 附件：常驻文件框直塞（2026-09-22 用户以阶跃为总结模型实测：docx 直塞上传+
     // 五段总结生成+抓取全链路通过）
@@ -303,7 +303,13 @@ const ADAPTERS = [
       '[class*="send-btn" i]',
     ],
     responseSelectors: [
-      'div[class*="text-foreground"][class*="leading-relaxed"]',
+      // 2026-11-26 新版 AI Studio 工作台改版校准（旧 text-foreground+leading-relaxed
+      // 已不存在，旧选择器全部 0 命中，曾致"回答完毕但抓取超时"）：
+      // 回答容器 = text-foreground + KaTeX 处理类（Tailwind arbitrary，用户气泡没有
+      // katex 类，为最稳特征）；第二级兜底靠 scrape"取最后一个最外层节点"跳过 user
+      // 气泡（CDP 实测：katex 组合精确命中回答容器；裸 text-foreground 命中 user+回答）
+      'div[class*="text-foreground"][class*="katex"]',
+      'div[class*="text-foreground"]',
       '[class*="markdown"]',
       '[class*="message-content"]',
       '[class*="answer" i]',

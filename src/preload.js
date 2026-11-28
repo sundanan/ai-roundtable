@@ -12,9 +12,16 @@ contextBridge.exposeInMainWorld('roundtable', {
   // ===== 服务编排（本地 HTTP / agent 触发轮次）=====
   // main 进程触发一轮圆桌：{ requestId, question }
   onServiceAsk: (fn) => ipcRenderer.on('service:ask', (_e, data) => fn(data)),
+  // 看门狗超时复位：main 侧已放弃该轮，renderer 强制终止旧轮次的等待/总结/回报
+  onServiceReset: (fn) => ipcRenderer.on('service:reset', (_e, data) => fn(data)),
   // renderer 上报进度 / 最终结果
   reportServiceProgress: (data) => ipcRenderer.send('service:progress', data),
   reportServiceResult: (data) => ipcRenderer.send('service:result', data),
+  // renderer 装配完成上报：/health 的 rendererReady 由此点亮（区别于窗口对象存在）
+  notifyReady: () => ipcRenderer.send('renderer:ready'),
+  // 轻量诊断时间线：每轮收尾推送一条（{startedAt, question, events[]}），
+  // 主进程留存最近 20 轮，HTTP GET /diagnostics 读取
+  reportDiag: (round) => ipcRenderer.send('service:diag', round),
 
   // ===== 历史记录（改进1，桌面端同步）=====
   saveHistory: (entry) => ipcRenderer.send('save-history', entry),

@@ -95,6 +95,10 @@ const askQueue = [];
 const ASK_QUEUE_MAX = 3;
 // 关窗保护（改进1）：有进行中的轮次/总结时，退出前需用户确认
 let roundActive = false;
+// renderer 装配完成标记：renderer 建好面板/绑定 UI 后经 IPC 通知（app.js 末尾）。
+// /health 据此区分「进程在但界面还没装配好」与「服务可用」——此前 ready 只看
+// 主窗口对象是否存在，窗口刚创建、renderer 尚未初始化时也会误报 ready
+let rendererReady = false;
 // ===== 分辨率自适应缩放 =====
 // 设计基准 = 开发机 2160×1440@2x 的窗口宽度 1080 DIP（用户确认该比例效果良好）。
 // 依据用主进程的 workArea DIP（不受网页缩放影响——渲染层 window.innerWidth 会随
@@ -117,15 +121,21 @@ const ROUND_WATCHDOG_MS = 25 * 60 * 1000;
 function armRoundWatchdog(requestId) {
   const pending = pendingRounds.get(requestId);
   if (!pending) return;
-  pending.watchdog = setTimeout(() => {
+  pending.watchdog = setTimeout(async () => {
     if (!pendingRounds.has(requestId)) return; // 已被正常回报清掉
-    pendingRounds.delete(requestId);
     console.error(`[watchdog] 轮次 ${requestId} 超过 ${ROUND_WATCHDOG_MS / 60000} 分钟未回报，强制释放 busy`);
-    if (pending.source === 'http' && pending.httpRes) {
-      try {
-        jsonResponse(pending.httpRes, 504, { ok: false, error: 'round-timeout', message: '本轮处理超时（25 分钟未回报），请重试' });
-      } catch {}
+    // renderer 侧旧轮次可能仍在等回复/总结：先复位（停止轮询、跳过总结、不再回报
+    // 旧轮），否则排队轮次下发后会被 renderer 的 busy 守卫拒掉
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('service:reset', { requestId });
     }
+    // 统一收尾：回写 504 + 调度排队。此前只删 pending 不调度队列，超时后排队请求
+    // 永久滞留、持续 429 直到重启（2026-11-26 审计）
+    await settleRound(requestId, {
+      error: 'round-timeout',
+      status: 504,
+      message: `本轮处理超时（${ROUND_WATCHDOG_MS / 60000} 分钟未回报），请重试`,
+    });
   }, ROUND_WATCHDOG_MS);
 }
 function clearRoundWatchdog(requestId) {
@@ -250,7 +260,19 @@ const httpServer = http.createServer(async (req, res) => {
       return jsonResponse(res, 403, { ok: false, error: 'forbidden', message: '跨站/来源校验未通过' });
     }
     if (req.method === 'GET' && req.url === '/health') {
-      return jsonResponse(res, 200, { ok: true, ready: !!(mainWindow && !mainWindow.isDestroyed()) });
+      // 分级探活（2026-11-26 审计）：ready 不再只看主窗口对象——renderer 装配完成
+      // 才算服务可用；roundActive/queueLength 供调用方判断「能不能立刻受理」
+      const winAlive = !!(mainWindow && !mainWindow.isDestroyed());
+      return jsonResponse(res, 200, {
+        ok: true,
+        alive: true,
+        ready: !!(winAlive && rendererReady), // 兼容旧字段语义：真正可受理
+        winAlive, // 窗口活着但 renderer 还没装配完（启动中）时为 true
+        rendererReady,
+        roundActive,
+        queueLength: askQueue.length,
+        version: app.getVersion(),
+      });
     }
     if (req.method === 'POST' && req.url === '/ask') {
       // 可选 token（ROUNDTABLE_TOKEN 环境变量启用；默认不设不校验）
@@ -295,12 +317,16 @@ const httpServer = http.createServer(async (req, res) => {
       } catch {}
       if (!question) return jsonResponse(res, 400, { ok: false, error: 'missing-question' });
       if (pendingRounds.size > 0 || askQueue.length > 0) {
-        // 改进2：不再直接 429——最多排 3 个 FIFO，当前轮结束后自动开始
+        // 改进2：不再直接 429——最多排 3 个 FIFO，当前轮结束后自动开始。
+        // 排队请求一律转异步语义：本连接已用 202 结束，不能再向同一 res 回写最终
+        // 结果——此前同步排队项保存 res、轮次结束后回写已结束的响应必抛错，调用方
+        // 只拿到 202 却按文档等同步结果。统一为：202 返回 requestId+poll，结果经
+        // /ask/status 轮询获取
         if (askQueue.length >= ASK_QUEUE_MAX) {
           return jsonResponse(res, 429, { ok: false, error: 'busy', message: '正在处理另一轮，且排队已满（最多 3 个），请稍候再试' });
         }
         const requestId = 'queue-' + Date.now();
-        askQueue.push({ requestId, question, sites, httpRes: async ? null : res, source: async ? 'http-async' : 'http' });
+        askQueue.push({ requestId, question, sites, httpRes: null, source: 'http-async' });
         console.log(`[http] 排队受理（第 ${askQueue.length} 位）: ${question}`);
         return jsonResponse(res, 202, {
           ok: true,
@@ -308,7 +334,7 @@ const httpServer = http.createServer(async (req, res) => {
           requestId,
           position: askQueue.length,
           poll: `/ask/status?id=${requestId}`,
-          message: `已排队（第 ${askQueue.length} 位），当前轮结束后自动开始`,
+          message: `已排队（第 ${askQueue.length} 位），当前轮结束后自动开始；结果请轮询 poll 获取`,
         });
       }
       const requestId = (async ? 'async-' : 'http-') + Date.now();
@@ -325,6 +351,10 @@ const httpServer = http.createServer(async (req, res) => {
         return jsonResponse(res, 202, { ok: true, accepted: true, requestId, poll: `/ask/status?id=${requestId}` });
       }
       return; // 同步模式：响应挂起，待 service:result 写回（看门狗兜底超时释放）
+    }
+    // 轻量诊断时间线：最近 20 轮的关键时间点（发送/附件/首次正文/完成/总结）
+    if (req.method === 'GET' && req.url === '/diagnostics') {
+      return jsonResponse(res, 200, { ok: true, rounds: diagRounds });
     }
     // 异步轮次状态查询：running=还在跑；done=已完成（item 为完整结果）；404=不存在
     if (req.method === 'GET' && req.url.startsWith('/ask/status')) {
@@ -383,12 +413,14 @@ function processAskQueue() {
   }
 }
 
-// renderer 回报最终结果 → HTTP 渠道回写 JSON（带 summaryFile 附件路径）
-ipcMain.on('service:result', async (_event, data) => {
-  const pending = pendingRounds.get(data.requestId);
-  if (!pending) return;
-  clearRoundWatchdog(data.requestId); // 正常回报，撤掉超时兜底
-  pendingRounds.delete(data.requestId);
+// 统一轮次收尾（成功/失败/超时同一条路）：清看门狗 → 落 docx/历史 → 回写 HTTP →
+// 调度排队。所有退出路径都必须经过这里，否则队列停止前进——历史坑：看门狗超时
+// 只删 pending 不调度，排队请求滞留到重启（2026-11-26 审计）
+async function settleRound(requestId, data) {
+  const pending = pendingRounds.get(requestId);
+  if (!pending) return; // 已被超时释放等场景：迟到的回报直接丢弃
+  clearRoundWatchdog(requestId); // 正常回报，撤掉超时兜底
+  pendingRounds.delete(requestId);
 
   // 有总结时落成 docx：附录含各家原文，正文可能数万字，文件形式体验远好于长文本。
   // 先建 docx 再落库：历史记录携带 summaryFile，异步轮次经 /ask/status 取结果时
@@ -400,24 +432,29 @@ ipcMain.on('service:result', async (_event, data) => {
 
   // 改进1：落库历史记录（跳过 busy/无数据轮次）
   if (!data.error && Array.isArray(data.replies)) {
+    // 覆盖率字段：调用方（微信/Hermes skill）据此向用户说明「本轮 N/M 家交卷」，
+    // 不再静默省略未交卷家——十家对比缺两家可能直接改变共识，透明优先
+    const successCount = data.replies.filter((r) => r && r.state === 'done').length;
     history.saveRound({
-      id: data.requestId,
+      id: requestId,
       ts: new Date().toISOString(),
       question: pending.question,
       source: pending.source,
       summary: data.summary || '',
       summaryError: data.summaryError || '',
       summaryFile: docxPath || '',
+      successCount,
+      total: data.replies.length,
       replies: data.replies || [],
     });
   }
 
-  if (pending.source === 'http') {
+  if (pending.source === 'http' && pending.httpRes) {
     try {
       if (data.error) {
-        // 渲染层拒绝/失败（如桌面端圆桌占用 busy、round-failed）：如实回错误码，
-        // 不伪装成 ok:true 的空成功——调用方（Hermes skill）需要靠状态码决定重试
-        jsonResponse(pending.httpRes, data.error === 'busy' ? 429 : 500, {
+        // 渲染层拒绝/失败/超时：如实回错误码，不伪装成 ok:true 的空成功——
+        // 调用方（Hermes skill）需要靠状态码决定重试
+        jsonResponse(pending.httpRes, data.status || (data.error === 'busy' ? 429 : 500), {
           ok: false,
           error: data.error,
           message: data.message || data.summaryError || '',
@@ -430,6 +467,9 @@ ipcMain.on('service:result', async (_event, data) => {
           summary: data.summary || '',
           summaryError: data.summaryError || '',
           replies: data.replies || [],
+          // 覆盖率：replies 里 state=done 的家数 / 参与家数，供调用方如实说明
+          successCount: (data.replies || []).filter((r) => r && r.state === 'done').length,
+          total: (data.replies || []).length,
           // 微信（Hermes skill）等渠道：有此字段时把该 docx 作为附件发给用户
           summaryFile: docxPath || '',
         });
@@ -437,11 +477,31 @@ ipcMain.on('service:result', async (_event, data) => {
     } catch (e) {
       console.error('[http] 回写失败:', e && e.message);
     }
-    processAskQueue(); // 同步轮次收尾同样要调度排队
-    return;
   }
-  // 本轮收尾（正常/失败/busy 均算）：调度下一个排队轮次
-  processAskQueue();
+  processAskQueue(); // 无论成功、失败、超时，都调度下一个排队轮次
+}
+
+// renderer 回报最终结果 → 统一收尾（HTTP 渠道回写 JSON，带 summaryFile 附件路径）
+ipcMain.on('service:result', (_event, data) => {
+  settleRound(data.requestId, data);
+});
+
+// renderer 装配完成（app.js 末尾）：面板/UI 全部就绪，/health 的 rendererReady 由此点亮；
+// 页面重载（did-start-loading）时熄灭，装配完成前 /health 不再误报 ready
+ipcMain.on('renderer:ready', () => {
+  rendererReady = true;
+  console.log('[health] renderer 装配完成，服务可受理');
+});
+
+// 轻量诊断时间线（P2）：renderer 每轮收尾推送一条，留存最近 20 轮；
+// GET /diagnostics 读取——排障时直接判断慢在发送/上传/生成/抓取/总结哪一段
+const DIAG_MAX_ROUNDS = 20;
+const diagRounds = [];
+ipcMain.on('service:diag', (_event, round) => {
+  if (round && typeof round === 'object' && Array.isArray(round.events)) {
+    diagRounds.push(round);
+    if (diagRounds.length > DIAG_MAX_ROUNDS) diagRounds.shift();
+  }
 });
 
 // renderer 上报进度（Phase 2 仅记录；Phase 3 用于增量更新卡片）。
@@ -889,6 +949,8 @@ async function createWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   // 分辨率自适应：加载完成/显示参数变化/窗口移动缩放时，重算并推送缩放系数
   win.webContents.on('did-finish-load', sendUiScale);
+  // 页面重载开始即熄灭 rendererReady：装配完成（renderer:ready）前 /health 不误报
+  win.webContents.on('did-start-loading', () => { rendererReady = false; });
   screen.on('display-metrics-changed', sendUiScale);
   win.on('resize', () => { clearTimeout(uiScaleTimer); uiScaleTimer = setTimeout(sendUiScale, 200); });
   win.on('move', () => { clearTimeout(uiScaleTimer); uiScaleTimer = setTimeout(sendUiScale, 200); });

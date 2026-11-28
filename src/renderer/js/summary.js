@@ -397,72 +397,9 @@ function buildWebSummaryPrompt(usable, skipped) {
   );
 }
 
-// 通用附件按钮候选：与 SUMMARIZER.uploadSelectors 同口径。总结模型已扩充到全部
-// 9 家，多数适配器没有专属 uploadSelectors——没有时用这份通用候选兜底
-// （点开懒加载的附件按钮让 input[type=file] 进 DOM，再 CDP 直塞）
-const GENERIC_UPLOAD_SELECTORS = [
-  '[class*="attach" i]',
-  '[aria-label*="附件" i]',
-  '[aria-label*="upload" i]',
-  '[data-testid*="attach" i]',
-  '[class*="upload" i]',
-  '[class*="clip" i]',
-];
-
-// 把附件文件上传进总结者页面：优先直接找 input[type=file]（CDP 直塞文件）；
-// 找不到时按 uploadSelectors 逐个点击附件按钮候选，等它进 DOM 再试。成功返回 true。
-// ad 由调用方传入（总结者适配器随设置切换，不是全局量——此前直接引用 summarizeViaWeb
-// 的局部 sumAd，回退路径一跑就 ReferenceError，整个总结失败而非降级为文本模式）
-async function tryUploadFile(sp, ad, filePath) {
-  let wcId;
-  try {
-    wcId = sp.webview.getWebContentsId();
-  } catch {
-    return false;
-  }
-  const setFiles = () => roundtable.setFileInput(wcId, filePath);
-  try {
-    await setFiles();
-    return true;
-  } catch {}
-  for (const sel of (ad && ad.uploadSelectors) || GENERIC_UPLOAD_SELECTORS) {
-    try {
-      const clicked = await execInPanel(
-        sp.webview,
-        `(function () {
-          var els = document.querySelectorAll(${JSON.stringify(sel)});
-          for (var i = 0; i < els.length; i++) {
-            var r = els[i].getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) { els[i].click(); return true; }
-          }
-          return false;
-        })()`
-      );
-      if (!clicked) continue;
-      await sleep(1000);
-      await setFiles();
-      return true;
-    } catch {}
-  }
-  return false;
-}
-
-// 附件刚经 CDP 塞入时，发送按钮有一段禁用窗口（2026-08-18 实测 t=0 disabled、
-// 约 1~5s 恢复 pointer），期间点击/回车都会被静默吞掉，输入框残留文本并最终报
-// "发送未生效"。发送前轮询等待按钮恢复可点；超时则照常尝试，由 sendToPanel 自行报错。
-async function waitSendReady(webview) {
-  const probe = `(function () {
-    var btn = document.querySelector('div[role="button"].ds-button--primary.ds-button--filled');
-    if (!btn) return true; // 按钮不存在（页面改版）时不阻塞，交给后续流程报错
-    return !/disable/i.test(btn.className) && getComputedStyle(btn).cursor !== 'not-allowed';
-  })()`;
-  for (let i = 0; i < 15; i++) {
-    try {
-      if (await execInPanel(webview, probe)) return;
-    } catch {}
-    await sleep(1000);
-  }
-}
+// 附件上传已并入生产 attach 通道（attach-file IPC，见 summarizeViaWeb 内调用）：
+// 此前的简版 tryUploadFile/waitSendReady 已删除——塞进 input 即算成功、只认
+// DeepSeek 发送键的就绪探测，都会在 chip 未就绪时造成"附件假成功/发送被吞"
 
 // 网页总结：全屏展开总结者面板 → 回首页开新会话 → 发模板提示词 → 轮询抓取至稳定。
 // 总结者账号只做总结：每次都从站点首页进入（等同新会话），上下文不跨轮累积，
@@ -490,17 +427,25 @@ async function summarizeViaWeb(usable, skipped) {
   } catch {}
 
   // 附件模式优先：模板+各家无删减原文进 docx 上传，输入框只发短指令（绕开字数限制）；
-  // 上传不可用（未找到文件输入框等）时回退为截断文本提示词
+  // 上传不可用时回退为截断文本提示词。复用回答面板的生产 attach 通道（attach-file
+  // IPC：三类入口 + chip 45s 校验 + change 补发 + 发送键就绪轮询），替换此前
+  // "塞进 input 即算成功"的简版上传——chip 未就绪时 DeepSeek 深思考等会内部禁用
+  // 发送键，总结静默发不出去（2026-11 大附件实测）；失败明确降级，不再假装成功
   let sendText;
   const file = await roundtable.buildUploadFile(buildUploadMarkdown(usable, skipped)).catch(() => null);
   let uploaded = false;
   if (file && file.ok && file.path) {
     setStatus(sp.statusEl, '正在上传原文附件…');
-    uploaded = await tryUploadFile(sp, sumAd, file.path);
+    const attRes = await roundtable
+      .attachFile(sp.webview.getWebContentsId(), file.path, '圆桌总结任务.docx', sumAd.attach || { input: 'resident' })
+      .catch(() => null);
+    uploaded = !!(attRes && attRes.ok);
+    if (!uploaded) console.warn('[summary] 附件未通过上传校验（chip 未出现），降级文本模式');
+    if (typeof diagEvent === 'function') diagEvent(uploaded ? 'summary-attach-ok' : 'summary-attach-fail', summarizerBaseName());
   }
   if (uploaded) {
-    setStatus(sp.statusEl, '等待附件就绪…');
-    await waitSendReady(sp.webview);
+    setStatus(sp.statusEl, '附件就绪，发送总结请求…');
+    // 发送键禁用窗口的就绪轮询由 sendToPanel 统一负责（约 60s），此处不再单独等待
     sendText = '请阅读附件，严格按附件开头的要求输出五段总结，不要输出附录或各家原文。';
   } else {
     setStatus(sp.statusEl, '附件上传不可用，改用文本模式…');
@@ -516,11 +461,13 @@ async function summarizeViaWeb(usable, skipped) {
   if (!res || !res.ok) {
     try { roundtable.setThrottling(sp.webview.getWebContentsId(), true); } catch {}
     setStatus(sp.statusEl, '发送失败');
+    if (typeof diagEvent === 'function') diagEvent('summary-send-failed', summarizerBaseName());
     throw new Error(
       `${summarizerBaseName()} 总结发送失败：${(res && res.error) || '未知'}。若尚未登录，请在全屏页面手动登录总结专用账号后再点「总结」`
     );
   }
   setStatus(sp.statusEl, '生成中…');
+  if (typeof diagEvent === 'function') diagEvent('summary-sent', summarizerBaseName());
 
   // 轮询抓取：连续多轮稳定且不同于基线才算完成（判据与回答抓取一致）
   const start = Date.now();
@@ -558,6 +505,7 @@ async function summarizeViaWeb(usable, skipped) {
     const need = lastText.length < 10 ? 8 : 3;
     if (stable >= need) {
       setStatus(sp.statusEl, '总结已生成');
+      if (typeof diagEvent === 'function') diagEvent('summary-done', summarizerBaseName());
       try { roundtable.setThrottling(sp.webview.getWebContentsId(), true); } catch {}
       return lastText;
     }

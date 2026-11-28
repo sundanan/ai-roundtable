@@ -6,12 +6,13 @@ cd "$(dirname "$0")"
 
 echo "==> 检查 Node.js 环境"
 if ! command -v node >/dev/null 2>&1; then
-  echo "错误：未找到 node。请先安装 Node.js 18+（https://nodejs.org 或发行版包管理器）" >&2
+  echo "错误：未找到 node。请先安装 Node.js 22.12+（https://nodejs.org 或发行版包管理器）" >&2
   exit 1
 fi
+# Electron 43 要求 Node >=22.12：低于此版本 npm install 能过、运行时才炸，装前就拦住
 NODE_MAJOR=$(node -p 'process.versions.node.split(".")[0]')
-if [ "$NODE_MAJOR" -lt 18 ]; then
-  echo "错误：Node.js 版本过低（当前 $(node -v)），需要 18+" >&2
+if [ "$NODE_MAJOR" -lt 22 ]; then
+  echo "错误：Node.js 版本过低（当前 $(node -v)），Electron 43 需要 22.12+" >&2
   exit 1
 fi
 echo "    node $(node -v) / npm $(npm -v)"

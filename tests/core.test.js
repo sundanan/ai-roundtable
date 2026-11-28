@@ -188,3 +188,30 @@ test('过渡句后跟实质内容 → 保留（真答案不误杀）', () => {
   );
   assert.notStrictEqual(cleanReply('我来帮你查一下今天天气：晴', ''), '');
 });
+
+test('回音剔除后仍过滤过渡句（坑：带 question 的真实路径曾绕过过滤）', () => {
+  // 真实圆桌调用总带 question——此前回音路径提前 return，过渡句漏过被判交卷
+  // （2026-11-26 审计：过滤逻辑写在提前返回之后，带 question 时永远执行不到）
+  assert.strictEqual(
+    cleanReply('武汉哪家流量卡最便宜\n我来帮你查一下武汉的流量卡行情。', '武汉哪家流量卡最便宜'),
+    ''
+  );
+  assert.strictEqual(
+    cleanReply('用一句话介绍杭州\n好的，我来帮你查一下相关资费信息', '用一句话介绍杭州'),
+    ''
+  );
+  // 过渡句后跟实质内容仍保留
+  assert.strictEqual(
+    cleanReply('武汉哪家流量卡最便宜\n我来帮你查一下。结论：电信 19 元档最便宜，含 280G。', '武汉哪家流量卡最便宜'),
+    '我来帮你查一下。结论：电信 19 元档最便宜，含 280G。'
+  );
+  // 回音剔除后整条为空 → 仍返回空（继续轮询），不抛错不残留
+  assert.strictEqual(cleanReply('用一句话介绍杭州', '用一句话介绍杭州'), '');
+});
+
+test('长回复不静默截断：抓取脚本无 8000 字硬截断，超限显式带 truncated 标记', () => {
+  const s = buildScrapeScript(ADAPTER, 'q');
+  assert.ok(!s.includes('slice(0, 8000)'), '不应再有 8000 字静默截断（曾丢长答案尾部）');
+  assert.ok(s.includes('MAX_REPLY_CHARS'), '应保留超高分母防异常页面');
+  assert.ok(s.includes('truncated'), '超限须显式带 truncated 标记供界面提示');
+});

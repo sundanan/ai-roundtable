@@ -6,7 +6,7 @@
  *   04-完成与总结.png     8 家终态 + LLM 总结渲染完成
  *   05-单家全文.png       展开回复最长的一家的完整回复
  *
- * 前置：应用以 --remote-debugging-port=9222 启动。
+ * 前置：应用以 --remote-debugging-port=9223 启动。
  * 运行：node scripts/cdp-shots.js   （一轮约 1~8 分钟，取决于最慢的一家）
  */
 const http = require('http');
@@ -14,7 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const WebSocket = require('ws');
 
-const PORT = 9222;
+const PORT = 9223;
 const OUT_DIR = path.join(__dirname, '..', 'docs', 'wechat-article');
 const QUESTION = '在厦门待两天，除了鼓浪屿和植物园，还有哪些地方值得玩';
 
@@ -91,7 +91,7 @@ async function main() {
     console.log(`等待应用就绪… (webview ${wv.length}/8)`);
     await sleep(2000);
   }
-  if (!host) throw new Error('找不到主页面目标（应用是否带 --remote-debugging-port=9222 启动？）');
+  if (!host) throw new Error('找不到主页面目标（应用是否带 --remote-debugging-port=9223 启动？）');
   console.log('webview 数:', wv.length, '，再等 10 秒让各家页面初始化…');
   await sleep(10000);
 

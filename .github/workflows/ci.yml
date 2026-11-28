@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # --ignore-scripts：跳过 electron 二进制下载（单测不跑 Electron，纯 JS 逻辑+文件一致性检查）
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: |
+          bash -n service.sh
+          bash -n install.sh
+          bash -n scripts/build-windows.sh
+          bash -n scripts/build-macos.sh
+          bash -n scripts/setup-autostart.sh

@@ -13,7 +13,7 @@ const WebSocket = require('ws');
 function httpJson(p, opts) {
   return new Promise((res, rej) => {
     const req = http.request(
-      { host: 'localhost', port: 9222, path: p, method: (opts && opts.method) || 'GET' },
+      { host: 'localhost', port: 9223, path: p, method: (opts && opts.method) || 'GET' },
       (r) => {
         let d = '';
         r.on('data', (c) => (d += c));

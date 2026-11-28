@@ -18,3 +18,6 @@ syncSendStopButton(false);
 // 关窗行为启动同步：把存储的设置（退出程序/最小化到托盘）告知主进程，
 // 主进程据此决定关窗即退出还是创建托盘常驻
 applyCloseMode();
+// 装配完成上报：面板/UI 全部就绪，主进程据此点亮 /health 的 rendererReady——
+// 区分「进程在但界面还没装配好（启动中）」与「服务可用」
+roundtable.notifyReady();

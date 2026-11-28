@@ -404,7 +404,11 @@ function buildScrapeScript(adapter, question) {
         // 在流内停顿 ≥3 个轮询周期就被当成完整答案交卷（2026-08-27 实测 24 点题：
         // 626 字推理被当回复）。生成中不管文本多长都不能判完成；按钮消失后自然走稳定判卷。
         if (stopVisible()) return { ok: true, pending: true, text: '' };
-        return { ok: true, text: text.slice(0, 8000) };
+        // 长回复不静默截断：此前 8000 字硬截断会丢长答案尾部，展开全文/历史/导出/
+        // 总结附录拿到的都是截断版；且截断后文本不再变化，可能被稳定判据提前交卷。
+        // 仅留超高分母防异常页面 innerText 爆炸，超限显式带 truncated 标记由界面提示
+        var MAX_REPLY_CHARS = 200000;
+        return { ok: true, text: text.slice(0, MAX_REPLY_CHARS), truncated: text.length > MAX_REPLY_CHARS };
       }
     }
     return { ok: false, error: '未抓取到回复内容' };
@@ -435,7 +439,7 @@ function cleanReply(text, question) {
   while (lines.length && (lines[lines.length - 1].trim() === '' || TRAIL.test(lines[lines.length - 1].trim()))) {
     lines.pop();
   }
-  const out = lines.join('\n').trim();
+  let out = lines.join('\n').trim();
   if (NOISE_LABELS.has(out)) return '';
   if (question) {
     const nq = normText(question);
@@ -447,7 +451,10 @@ function cleanReply(text, question) {
         if (nl && nl.length >= 4 && (nl === nq || nq.startsWith(nl))) ls.shift();
         else break;
       }
-      return ls.join('\n').trim();
+      out = ls.join('\n').trim();
+      // 不在此提前 return：回音剔除后仍须过下方过渡句过滤——此前该路径直接返回，
+      // 而真实圆桌调用总带 question，导致 Kimi"我先帮你查一下"等过渡句漏过过滤
+      // 被判交卷（2026-11-26 审计确认的绕过路径）
     }
   }
   // 整条回复只是"过渡句/状态行"：返回空让轮询继续等真答案。均为实测踩坑——

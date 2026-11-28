@@ -94,11 +94,14 @@ async function runSendTask(p, text) {
   } catch {}
   // 附件（随问题分发）：按各家 attach 配置上传，chip 校验失败自动降级纯文本
   p.attachNote = '';
+  p.attachDropped = false; // 附件半路被放弃（阻塞发送兜底）时置位，完成态在行上标注
+  p.replyTruncated = false; // 回复超过抓取安全上限被显式截断时置位
   const att = typeof getActiveAttachment === 'function' ? getActiveAttachment() : null;
   if (att && attachThisRound && p.adapter.attach &&
       p.adapter.maxAttachMB && Math.ceil((att.size || 0) / 1048576) > p.adapter.maxAttachMB) {
     // 单文件超平台上限：直接纯文本（如 Kimi 10MB 硬限制，2026-10-17 实测）
     setStatus(p.statusEl, `该家单文件上限 ${p.adapter.maxAttachMB}MB，纯文本发送`);
+    diagEvent('attach-oversize', p.adapter.id);
   } else if (att && attachThisRound && p.adapter.attach) {
     setStatus(p.statusEl, '上传附件…');
     const attRes = await roundtable
@@ -106,6 +109,7 @@ async function runSendTask(p, text) {
       .catch(() => null);
     if (attRes && attRes.ok) {
       p.attachNote = '📎';
+      diagEvent('attach-ok', p.adapter.id);
       // 附件上传后发送键有禁用窗口（MiMo 曾"发送未生效"卡住）：轮询等按钮恢复可点，
       // 最多 12s；探测失败不阻塞，交给 sendToPanel 的三段降级自行处理
       setStatus(p.statusEl, '等待发送就绪…');
@@ -140,6 +144,7 @@ async function runSendTask(p, text) {
       }
     } else {
       setStatus(p.statusEl, '附件不可用，纯文本发送');
+      diagEvent('attach-fail', p.adapter.id);
     }
   }
   try {
@@ -171,6 +176,8 @@ async function runSendTask(p, text) {
     if ((!res || !res.ok) && p.attachNote === '📎') {
       setStatus(p.statusEl, '附件阻塞发送，改纯文本重发…');
       p.attachNote = '';
+      p.attachDropped = true; // 完成态行上标注「附件未就绪降级纯文本」，不再静默
+      diagEvent('attach-dropped', p.adapter.id);
       try { p.webview.loadURL(p.adapter.url).catch(() => {}); } catch {}
       await waitWebviewReady(p.webview);
       await sleep(4000);
@@ -186,10 +193,12 @@ async function runSendTask(p, text) {
         p.rowBodyEl.textContent = '等待回复…';
       }
       if (!roundAborted) setStatus(p.statusEl, '已发送'); // 停止后不改写「已停止」
+      diagEvent('sent', p.adapter.id);
     } else {
       p.state = 'error';
       p.pageDirty = true;
       const msg = (res && res.error) || '注入失败';
+      diagEvent('send-failed', `${p.adapter.id} ${msg}`);
       setStatus(p.statusEl, msg);
       const cat = await detectErrorCategory(p, msg);
       setCardState(p, ERR_LABELS[cat], 'err', cat);
@@ -217,6 +226,7 @@ async function runSendTask(p, text) {
 
 async function broadcast(text, siteIds) {
   roundAborted = false; // 新一轮开始，清除上一轮的停止标记
+  diagStart(text); // 轻量诊断：本轮时间线开始（收尾在 checkRoundSettled）
   // 按钮切「⏹ 停止」不在这里手工改写：下方标记面板 sending 后由 updateProgress 统一驱动
   currentQuestion = text;
   // 微信/agent 发起的轮次：问题同步显示到输入框（桌面端 submit 本就来自输入框）
@@ -380,6 +390,37 @@ function stopRound() {
   updateProgress(); // 面板到终态后由 syncSendStopButton 自动复原「发送」
 }
 
+// ================= 轻量诊断时间线（P2，2026-11-26 审计建议10）=================
+// 每轮记录关键时间点（开始/附件/发送/首次正文/完成/总结），收尾时整条推给主进程
+// 留存最近 20 轮（HTTP GET /diagnostics 读取）。目的：排障时直接判断慢在
+// 发送、上传、生成、抓取还是总结哪一段，减少"再测一轮看看"的盲排查。
+const DIAG_MAX_ROUNDS = 20; // 主进程侧同样按此上限留存
+let diagCur = null;
+
+function diagStart(question) {
+  diagCur = {
+    startedAt: Date.now(),
+    question: String(question || '').slice(0, 200),
+    events: [{ t: 0, type: 'round-start' }],
+  };
+}
+
+function diagEvent(type, detail) {
+  if (!diagCur) return;
+  const ev = { t: Date.now() - diagCur.startedAt, type };
+  if (detail !== undefined) ev.detail = String(detail).slice(0, 120);
+  diagCur.events.push(ev);
+}
+
+function diagFinish() {
+  if (!diagCur) return;
+  const round = diagCur;
+  diagCur = null;
+  try {
+    roundtable.reportDiag(round); // 主进程留存（脱敏不做：仅本机 127.0.0.1 可读，同历史接口）
+  } catch {}
+}
+
 // 「＋ 新问题」配套复位：除清空输入框（ui.js 已做）外，把轮次相关界面全部归位
 // 待命——回复行回「待发送/尚未发送」（含被隐藏的未参与行重新显示）、进度归零、
 // 总结/发送按钮复原、总结面板复位空态骨架（lastSummary 同步清空）。
@@ -401,6 +442,9 @@ function resetToStandby() {
     p.baselineText = '';
     p.genStart = null;
     p.pendingVerifyResend = false;
+    p.attachNote = '';
+    p.attachDropped = false;
+    p.replyTruncated = false;
     p.state = 'idle';
     p.row.style.display = '';
     p.row.classList.remove('failed');
@@ -446,6 +490,7 @@ async function pollOnce() {
     }
     if (!res || !res.ok) return; // 抓空不计活动，同上
     p.lastActivityAt = Date.now(); // 有进展（pending 或抓到内容）：刷新看门狗
+    p.replyTruncated = !!res.truncated; // 超安全上限被显式截断（界面完成态提示）
     // 站点风控/人机验证拦截：立即判错并提示人工处理，不再空等
     if (res.blocked) {
       p.state = 'error';
@@ -504,6 +549,7 @@ async function pollOnce() {
         p.genStart = Date.now();
         setStatus(p.statusEl, '生成中…');
         setCardState(p, '生成中…', 'warn');
+        diagEvent('first-content', p.adapter.id); // 首次抓到实质正文
       }
       // 已进入生成中后，状态文字交给 1s 计时器维护（生成中… Ns），这里不再覆盖
       p.rowBodyEl.className = 'row-body';
@@ -518,13 +564,18 @@ async function pollOnce() {
       p.state = 'done';
       p.reply = text;
       p.genStart = null;
-      setStatus(p.statusEl, '已完成');
+      setStatus(p.statusEl, p.replyTruncated ? '已完成（超长截断）' : '已完成');
       setCardState(p, '已完成 ✓', 'ok');
-      p.rowStateEl.title = '点击跳转总结原文';
+      // 完成态行上标注异常语义：附件半路被放弃 / 回复超长被截断，不再静默
+      p.rowStateEl.title =
+        (p.attachDropped ? '已完成（附件未就绪，已降级纯文本）· ' : '') +
+        (p.replyTruncated ? '已完成（回复超长已截断）· ' : '') +
+        '点击跳转总结原文';
       // 预览固定多行纯文本（超出裁剪）；全文点行就地展开（I2）
       p.rowBodyEl.className = 'row-body';
       p.rowBodyEl.textContent = text;
       if (!p.rowFullEl.hidden) renderRowFull(p);
+      diagEvent('done', p.adapter.id);
     }
     updateProgress();
   });
@@ -564,6 +615,8 @@ function checkRoundSettled() {
   const doneCount = scope.filter((p) => p.state === 'done').length;
   if (!doneCount) return;
   roundSettleHandled = true;
+  diagEvent('round-settled', `${doneCount}/${scope.length}`);
+  diagFinish(); // 本轮时间线落盘（经主进程留存，GET /diagnostics 读取）
   notify('AI 圆桌', `本轮 ${doneCount}/${scope.length} 家已交卷`);
   if (getAutoSummary() && !activeServiceRequestId) summarizeDesktop().catch(() => {});
 }
@@ -637,6 +690,9 @@ async function summarizeDesktop() {
 // main 进程经 IPC 触发一轮圆桌：广播 → 等回复 → 总结 → 回报结果。
 let activeServiceRequestId = null; // 正在跑的服务轮次 id（供 updateProgress 上报进度）
 let serviceBusy = false;
+// 服务轮次代号：看门狗超时复位时递增，旧流程醒来后凭代号不一致立即退出——
+// 不再补总结、不再回报（回报也会被 main 丢弃），避免占着 busy 拒掉排队轮次
+let serviceGen = 0;
 
 // 本轮参与面板（改进2：子集；无则全部）
 function roundScope() {
@@ -645,14 +701,15 @@ function roundScope() {
     : [...panels.values()];
 }
 
-// 等待本轮面板到达终态（done/error），或整体超时。
+// 等待本轮面板到达终态（done/error），或整体超时/被超时复位（gen 失配即提前返回）。
 // 上限放宽到 15 分钟：深度研究/长思考类回答可跑到 10 分钟以上，420s 会在其
 // 仍生成时截断丢答案（2026-09 按用户反馈"等单一模型完成太短"放宽）。
 // 所有面板到终态会提前返回，简单轮次不受影响。
-function waitForRoundComplete(timeoutMs = 900000) {
+function waitForRoundComplete(timeoutMs = 900000, gen = serviceGen) {
   return new Promise((resolve) => {
     const start = Date.now();
     const timer = setInterval(() => {
+      if (gen !== serviceGen) return (clearInterval(timer), resolve()); // 已被超时复位
       const terminal = roundScope().every((p) => p.state === 'done' || p.state === 'error');
       if (terminal || Date.now() - start > timeoutMs) {
         clearInterval(timer);
@@ -669,6 +726,7 @@ function collectReplies() {
     name: p.adapter.name,
     state: p.state,
     text: p.reply || '',
+    attachDropped: !!p.attachDropped, // 该家附件半路被放弃（纯文本回答），调用方可标注
   }));
 }
 
@@ -693,9 +751,11 @@ roundtable.onServiceAsk(async ({ requestId, question, sites }) => {
   serviceBusy = true;
   activeServiceRequestId = requestId;
   attachThisRound = false; // HTTP/agent 轮次不携带桌面输入框附件
+  const myGen = ++serviceGen;
   try {
     broadcast(question, sites); // 内部会设置 currentQuestion 并启动轮询（sites 为可选子集）
-    await waitForRoundComplete();
+    await waitForRoundComplete(900000, myGen);
+    if (myGen !== serviceGen) return; // 已被看门狗超时复位：不补总结、不回报（回报也会被丢弃）
     let summary = '';
     let summaryError = '';
     try {
@@ -710,4 +770,28 @@ roundtable.onServiceAsk(async ({ requestId, question, sites }) => {
     serviceBusy = false;
     activeServiceRequestId = null;
   }
+});
+
+// 看门狗超时复位（main 侧 25 分钟未回报时下发）：强制终止当前服务轮次的等待与
+// 轮询，面板标「已超时」；serviceGen 递增让旧流程立即退出（不补总结、不回报），
+// serviceBusy/activeServiceRequestId 提前让位——否则排队轮次下发后会被上面的
+// busy 守卫拒掉，只能重启恢复（2026-11-26 审计）
+roundtable.onServiceReset(() => {
+  if (!activeServiceRequestId) return; // 轮次已自然结束：复位无从谈起
+  serviceGen += 1;
+  activeServiceRequestId = null;
+  serviceBusy = false;
+  roundAborted = true;
+  stopPoller();
+  for (const p of roundScope()) {
+    if (p.state === 'sending' || p.state === 'generating') {
+      p.state = 'error';
+      p.genStart = null;
+      setCardState(p, '已超时复位', 'warn');
+      p.rowBodyEl.className = 'row-body placeholder';
+      p.rowBodyEl.textContent = '服务等待超时，本轮已复位；可点 ↻ 重发';
+      setStatus(p.statusEl, '已超时');
+    }
+  }
+  updateProgress(); // 恢复发送/停止按钮形态
 });
