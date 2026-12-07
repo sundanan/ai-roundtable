@@ -556,10 +556,10 @@ async function pollOnce() {
       p.rowBodyEl.textContent = text;
       if (!p.rowFullEl.hidden) renderRowFull(p); // I2：展开态下同步刷新全文
     }
-    // 连续多轮（约 12s）抓到相同文本才判完成：思考/搜索中的短暂停顿不该掐断输出
-    // （此前 2 轮即判完成，曾把智谱思考前奏、MiniMax 搜索前奏当完整答案）。
-    // 超短回复（<10 字）可能是页面噪声（文心曾抓到"通知"二字），要求 8 轮稳定才交卷
-    const needStable = text.length < 10 ? 8 : 3;
+    // 连续多轮抓到相同文本才判完成：普通正文约 12s，超短噪声约 24s；
+    // Kimi 计划式前奏（"我先……再……然后……"）延长到约 90s，给后文留出时间。
+    // 前奏期间文本一旦变化，stableCount 清零，继续抓完整答案。
+    const needStable = requiredStableRounds(text);
     if (p.stableCount >= needStable) {
       p.state = 'done';
       p.reply = text;

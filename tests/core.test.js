@@ -8,6 +8,8 @@ const assert = require('node:assert');
 const {
   normText,
   cleanReply,
+  isPlanPrelude,
+  requiredStableRounds,
   renderMarkdown,
   buildPrepareScript,
   buildFillScript,
@@ -207,6 +209,48 @@ test('回音剔除后仍过滤过渡句（坑：带 question 的真实路径曾�
   );
   // 回音剔除后整条为空 → 仍返回空（继续轮询），不抛错不残留
   assert.strictEqual(cleanReply('用一句话介绍杭州', '用一句话介绍杭州'), '');
+});
+
+test('Kimi 多句行动计划前奏 → 延长稳定观察，不直接丢弃（2026-12-07 反馈）', () => {
+  const cases = [
+    '我先分析问题，再检索相关资料，然后给出建议。',
+    '我先查一下两地城运中心的公开做法，再给你归纳。',
+    '我会先梳理现有政策，然后结合武汉实际提出三条可落地建议。',
+    '让我先搜索最新数据，再核对来源，最后总结结论。',
+  ];
+  for (const t of cases) {
+    assert.strictEqual(isPlanPrelude(t), true, `应识别为计划前奏：${t}`);
+    assert.strictEqual(requiredStableRounds(t), 30, `前奏应等待约90s：${t}`);
+    assert.strictEqual(cleanReply(t, ''), t, '前奏文本须保留，不能误删可能的最终答案');
+  }
+});
+
+test('完整答案与操作步骤不按计划前奏延长等待', () => {
+  const cases = [
+    // 前奏后已有实质结论：不再是纯计划
+    '我先检索了公开资料，再核对数据。结论：当前应优先建设统一数据底座。',
+    // 多行/分点答案：即使含"先……再……"也不延长
+    '实施步骤：\n1. 先统一数据标准\n2. 再开展试点\n3. 然后全市推广',
+    // 非第一人称的客观操作指引：不延长
+    '先关闭阀门，再打开通风设备，然后检查报警器。',
+    // 直接回答"分几步"的问题：有数字，不延长
+    '可以分三步：先摸底数，再建机制，然后做评估。',
+  ];
+  for (const t of cases) {
+    assert.strictEqual(isPlanPrelude(t), false, `不应判为纯计划前奏：${t}`);
+    assert.strictEqual(requiredStableRounds(t), 3);
+  }
+  assert.strictEqual(requiredStableRounds('好'), 8);
+});
+
+test('Kimi 专属 stopSelectors 进入抓取脚本（新版停止键无 aria-label）', () => {
+  const { ADAPTERS } = require('../src/adapters.js');
+  const kimi = ADAPTERS.find((a) => a.id === 'kimi');
+  assert.ok(kimi.stopSelectors.includes('.send-button-container.stop'));
+  const s = buildScrapeScript(kimi, '复杂问题');
+  assertCompiles(s);
+  assert.ok(s.includes('"stopSelectors"'));
+  assert.ok(s.includes('.send-button-container.stop'));
 });
 
 test('长回复不静默截断：抓取脚本无 8000 字硬截断，超限显式带 truncated 标记', () => {

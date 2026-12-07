@@ -160,6 +160,12 @@ const ADAPTERS = [
     // watchStop + staleMax 放宽：Kimi 常自动进联网研究，数分钟内页面无新回复文本，
     // 默认 8 轮陈旧检测会误杀（2026-08 曾把已答完的研究判成失败）
     watchStop: true,
+    // 2026-12-07 实测：Kimi 新版生成中发送键容器为
+    // div.send-button-container.disabled.stop（无 aria-label/data-testid，旧的
+    // button[aria-label*=停止] 等选择器全部落空）。漏判会导致正文停顿约 12s 即
+    // 被当成完整答案；复杂问题的「我先检索/分析，再……」前奏尤其容易中招。
+    // 生成结束后类名回到 send-button-container.disabled（无 stop）。
+    stopSelectors: ['.send-button-container.stop'],
     staleMax: 40,
     // reloadOnSendFail：Kimi 会话偶发损坏——内容已填进输入框但提交报错，
     // 手动刷新+重贴可恢复；发送失败时自动刷新页面重发一次（2026-08 超时根因）

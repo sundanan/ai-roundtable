@@ -500,9 +500,8 @@ async function summarizeViaWeb(usable, skipped) {
       lastText = t;
       stable = 0;
     }
-    // 计数达到 3 判完成（含变化首轮共约 12 秒稳定，与回答抓取判据一致）；
-    // 超短内容几乎必是噪声，要求 8 轮
-    const need = lastText.length < 10 ? 8 : 3;
+    // 与回答抓取同一判据：普通正文约 12s，超短噪声 8 轮，计划前奏延长观察
+    const need = requiredStableRounds(lastText);
     if (stable >= need) {
       setStatus(sp.statusEl, '总结已生成');
       if (typeof diagEvent === 'function') diagEvent('summary-done', summarizerBaseName());

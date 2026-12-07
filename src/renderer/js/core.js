@@ -252,6 +252,7 @@ function buildScrapeScript(adapter, question) {
     responseSelectors: adapter.responseSelectors,
     question: (question || '').trim(),
     watchStop: !!adapter.watchStop,
+    stopSelectors: adapter.stopSelectors || [],
     pruneSelectors: adapter.pruneSelectors || [],
     // strictResponse：只用适配器专属选择器，跳过通用兜底。
     // 适用于「兜底选择器会误中首页元素」的站点：MiMo 首页示例问题按钮类名含 message，
@@ -279,10 +280,14 @@ function buildScrapeScript(adapter, question) {
     // watchStop 家专用：短文本且"停止生成"按钮仍可见 → 还在思考/搜索，继续等待
     function stopVisible() {
       if (!cfg.watchStop) return false;
-      var els = document.querySelectorAll(
+      // 适配器专属停止态优先：Kimi 2026-12 的停止键是无 aria-label/testid 的
+      // div.send-button-container.stop，通用选择器识别不到。
+      var stopSels = cfg.stopSelectors.concat([
         'button[aria-label*="停止"], button[aria-label*="stop" i], [data-testid*="stop" i], ' +
         '[class*="stop-btn" i], [class*="stop_btn" i], [class*="stopBtn" i], ' +
-        '[class*="stop-generat" i], [class*="stopGenerat" i]');
+        '[class*="stop-generat" i], [class*="stopGenerat" i]'
+      ]);
+      var els = document.querySelectorAll(stopSels.join(','));
       for (var k = 0; k < els.length; k++) {
         var r = els[k].getBoundingClientRect();
         if (r.width > 0 && r.height > 0) return true;
@@ -426,6 +431,31 @@ const NOISE_LABELS = new Set([
 const normText = (s) =>
   String(s).replace(/[\s\u00a0\u200b]+/g, '').replace(/[\p{P}\p{S}]/gu, '');
 
+// 多句行动计划前奏：如「我先检索资料，再核对数据，然后给出建议。」
+// 2026-12-07 孙处反馈 Kimi 复杂问题会先报计划，旧过滤只覆盖单句过渡话，这类
+// "先……再……然后……"会漏过并在文本短暂稳定后被判完成。不能直接删除：用户问
+// "你会怎么做/分几步"时，同样的话可能就是最终答案。因此只用于延长观察期，
+// 给后文留出到达时间；含换行、数字、冒号或已经展开的内容不视为纯计划前奏。
+const PLAN_START = /^(好的?[，,。!！]?)?(我会|我|让我|接下来我|下面我)/;
+const PLAN_SEQUENCE =
+  /先.{0,80}?(再|然后|接着|随后).{0,80}?(给出|提出|形成|提供|归纳|总结|说明|回答|分析|整理|梳理|核对|查询|查找|搜索|检索|研究|看看)/;
+
+function isPlanPrelude(text) {
+  const out = String(text || '').trim();
+  if (!out || out.length > 120 || out.includes('\n') || /[0-9：:]/.test(out)) return false;
+  const normOut = out.replace(/\s+/g, '');
+  const sentences = normOut.split(/[。！？；]/).filter(Boolean);
+  return sentences.length <= 2 && PLAN_START.test(normOut) && PLAN_SEQUENCE.test(normOut);
+}
+
+// 判完成所需的稳定轮数（每轮约 3s）：普通正文 3 轮（约 12s，含变化首轮），
+// 超短噪声 8 轮，计划前奏 30 轮（约 90s）。计划前奏只延长等待、不丢弃文本。
+function requiredStableRounds(text) {
+  if (String(text || '').length < 10) return 8;
+  if (isPlanPrelude(text)) return 30;
+  return 3;
+}
+
 // 清洗抓到的回复：截断「猜你想问」类推荐区块，去掉尾部按钮文字（编辑/复制/分享…）；
 // 传入 question 时额外剔除首行的"问题回音"（千问等会把问题复述成第一行再接正文，
 // 节点级排除兜不住这种"回音独立成行"的情况，曾混进总结附录）
@@ -469,7 +499,8 @@ function cleanReply(text, question) {
   if (
     /^使用\d+个工具$/.test(normOut) ||
     /^理解\d+个\S{0,8}文件$/.test(normOut) ||
-    (normSentences.length === 1 &&
+    (!isPlanPrelude(out) &&
+      normSentences.length === 1 &&
       normOut.length <= 60 &&
       !/[0-9：:]/.test(normOut) &&
       TRANS_START.test(normOut))
@@ -694,6 +725,8 @@ if (typeof module !== 'undefined' && module.exports) {
     buildLoginProbeScript,
     normText,
     cleanReply,
+    isPlanPrelude,
+    requiredStableRounds,
     execInPanel,
     sleep,
     sendToPanel,
