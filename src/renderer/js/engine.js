@@ -594,6 +594,12 @@ async function pollOnce() {
         setStatus(p.statusEl, '生成中…');
         setCardState(p, '生成中…', 'warn');
       }
+      // 首次发现选项可能发生在 sending → generating 的同一轮，不能让上面的
+      // 默认“生成中”覆盖“待点选”状态和按钮。
+      if (p.choiceRequired) {
+        setStatus(p.statusEl, '等待手动点选选项');
+        setCardState(p, `待点选 ${p.choiceOptions.length} 项`, 'warn');
+      }
       updateProgress();
       return;
     }

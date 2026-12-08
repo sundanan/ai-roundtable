@@ -405,14 +405,17 @@ function buildScrapeScript(adapter, question) {
         if (cfg.choiceContainerSelectors.length) {
           for (var cc = 0; cc < cfg.choiceContainerSelectors.length; cc++) {
             try {
+              var matchedChoiceContainer = false;
               var containers = document.querySelectorAll(cfg.choiceContainerSelectors[cc]);
               for (var cj = containers.length - 1; cj >= 0; cj--) {
                 if (containers[cj] === liveReplyNode || containers[cj].contains(liveReplyNode)) {
                   choiceRoot = containers[cj];
+                  matchedChoiceContainer = true;
                   break;
                 }
               }
-              if (choiceRoot !== liveReplyNode) break;
+              // 只有当前选择器已命中包含回复的容器时才停止；否则继续尝试后续选择器。
+              if (matchedChoiceContainer) break;
             } catch (e) {}
           }
         }
