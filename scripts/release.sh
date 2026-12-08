@@ -7,7 +7,7 @@
 #    删除前列出待删文件并要求确认，绝不自动删。
 #
 # 用法：
-#   bash scripts/release.sh manifest dist/AI圆桌-1.4.10-win-x64-绿色版.zip ...
+#   bash scripts/release.sh manifest dist/AI圆桌-1.4.11-win-x64-绿色版.zip ...
 #   bash scripts/release.sh clean
 set -euo pipefail
 cd "$(dirname "$0")/.."
