@@ -228,6 +228,12 @@ const ADAPTERS = [
     // watchStop：联网搜索阶段回复区长期停留在"我先搜一下"前奏文本，
     // 靠停止按钮可见性保持等待，避免前奏被当答案（2026-08 曾误判）
     watchStop: true,
+    // 2026-12-08：MiniMax 会在助手回复下方给出可点击的方案/澄清选项。
+    // 检测到后不自动代选，立即提醒用户点选；轮询保持 generating，点选后继续抓后续回答。
+    detectChoices: true,
+    // 选项可能位于 assistant-segment-active 外层的 assistant-active-flow；
+    // 只取包含最新回复的那个回复流，避免扫到历史消息或侧栏。
+    choiceContainerSelectors: ['[data-testid="assistant-active-flow"]'],
     inputSelectors: [
       'textarea[placeholder]',
       '[contenteditable="true"]',

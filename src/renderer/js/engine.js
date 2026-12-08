@@ -95,7 +95,8 @@ async function runSendTask(p, text) {
   // 附件（随问题分发）：按各家 attach 配置上传，chip 校验失败自动降级纯文本
   p.attachNote = '';
   p.attachDropped = false; // 附件半路被放弃（阻塞发送兜底）时置位，完成态在行上标注
-  p.replyTruncated = false; // 回复超过抓取安全上限被显式截断时置位
+    p.replyTruncated = false; // 回复超过抓取安全上限被显式截断时置位
+  resetChoiceState(p);
   const att = typeof getActiveAttachment === 'function' ? getActiveAttachment() : null;
   if (att && attachThisRound && p.adapter.attach &&
       p.adapter.maxAttachMB && Math.ceil((att.size || 0) / 1048576) > p.adapter.maxAttachMB) {
@@ -250,6 +251,7 @@ async function broadcast(text, siteIds) {
       p.staleCount = 0; // 连续抓到陈旧回复的次数
       p.baselineText = ''; // 发送前的上一条回复（陈旧检测基线）
       p.genStart = null;
+      resetChoiceState(p);
       p.state = 'sending';
       p.row.style.display = ''; // 优化4：参与的家显示
       setStatus(p.statusEl, '发送中…');
@@ -305,6 +307,7 @@ async function resendPanel(id) {
   p.staleCount = 0;
   p.baselineText = '';
   p.genStart = null;
+  resetChoiceState(p);
   p.state = 'sending';
   setStatus(p.statusEl, '发送中…');
   setCardState(p, '补发中…', 'info');
@@ -381,6 +384,7 @@ function stopRound() {
     if (p.state === 'sending' || p.state === 'generating') {
       p.state = 'error';
       p.genStart = null;
+      resetChoiceState(p);
       setCardState(p, '⏹ 已停止', 'warn');
       p.rowBodyEl.className = 'row-body placeholder';
       p.rowBodyEl.textContent = '已手动停止，可点 ↻ 重发';
@@ -445,6 +449,7 @@ function resetToStandby() {
     p.attachNote = '';
     p.attachDropped = false;
     p.replyTruncated = false;
+    resetChoiceState(p);
     p.state = 'idle';
     p.row.style.display = '';
     p.row.classList.remove('failed');
@@ -464,16 +469,86 @@ function resetToStandby() {
   resetSummaryPanel();
 }
 
+// ================= 可点击选项：人工点选后继续抓取 =================
+// 不自动代选、不重发问题。choiceRequired 期间 p.state 仍是 generating，因此
+// 不会进入 done/error、不会触发总结；稳定计数持续清零，轮询继续观察后续回答。
+function resetChoiceState(p) {
+  p.choiceRequired = false;
+  p.choiceOptions = [];
+  p.choiceNotified = false;
+  p.choiceNotifySignature = '';
+  p.choiceWaitStartedAt = null;
+  p.choiceMissingRounds = 0;
+  p.choiceText = '';
+  p.hasFreshReply = false;
+  if (p.rowChoiceBtn) p.rowChoiceBtn.hidden = true;
+  if (p.row) p.row.classList.remove('choice-waiting');
+}
+
+function updateChoiceWaiting(p, rawChoices, { pending = false, text = '' } = {}) {
+  const options = Array.isArray(rawChoices)
+    ? rawChoices.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
+    : [];
+  if (options.length) {
+    const isNew = !p.choiceRequired;
+    p.choiceRequired = true;
+    p.choiceOptions = options;
+    p.choiceMissingRounds = 0;
+    p.stableCount = 0;
+    if (text) p.choiceText = text;
+    if (isNew) {
+      p.choiceWaitStartedAt = Date.now();
+      diagEvent('choice-required', `${p.adapter.id}: ${options.join(' / ')}`);
+      if (!p.lastText) {
+        p.rowBodyEl.className = 'row-body placeholder';
+        p.rowBodyEl.textContent = '检测到可点击选项，请点「👆 去点选」或打开该家页面操作；选择后自动继续抓取。';
+      }
+    }
+    const notifySignature = options.join('\u0001');
+    if (!p.choiceNotified || p.choiceNotifySignature !== notifySignature) {
+      p.choiceNotified = true;
+      p.choiceNotifySignature = notifySignature;
+      notify('AI 圆桌', `${p.adapter.name} 有选项待你点选`);
+    }
+    setStatus(p.statusEl, '等待手动点选选项');
+    setCardState(p, `待点选 ${options.length} 项`, 'warn');
+    p.rowStateEl.title = `请在 ${p.adapter.name} 页面点选：${options.join(' / ')}。选择后继续抓取，不会重发原问题。`;
+    return true;
+  }
+  if (!p.choiceRequired) return false;
+  // 点击后页面可能重渲染，选项会短暂消失。连续两轮确认消失，或已进入 pending /
+  // 抓到不同文本，才解除等待，避免选项尚未重新挂载就误判完成。
+  p.choiceMissingRounds = (p.choiceMissingRounds || 0) + 1;
+  const textChanged = !!text && !!p.choiceText && text !== p.choiceText;
+  if (!pending && !textChanged && p.choiceMissingRounds < 2) {
+    p.stableCount = 0;
+    return true;
+  }
+  p.choiceRequired = false;
+  p.choiceOptions = [];
+  p.choiceNotified = false;
+  p.choiceNotifySignature = '';
+  p.choiceWaitStartedAt = null;
+  p.choiceMissingRounds = 0;
+  p.choiceText = '';
+  if (p.rowChoiceBtn) p.rowChoiceBtn.hidden = true;
+  p.row.classList.remove('choice-waiting');
+  setStatus(p.statusEl, '已点选，继续抓取…');
+  setCardState(p, '生成中…', 'warn');
+  return false;
+}
+
 async function pollOnce() {
   const tasks = [...panels.values()].map(async (p) => {
     if (p.state === 'done' || p.state === 'idle') return;
     // 活动看门狗：发送后长时间抓取毫无进展（执行超时/返回空，既非 pending 也无文本）
     // → 判错误，不再静默空转到轮次上限。error 面板不查（保留"迟到回复复活"机会）。
-    if ((p.state === 'sending' || p.state === 'generating') && p.lastActivityAt) {
+    if ((p.state === 'sending' || p.state === 'generating') && p.lastActivityAt && !p.choiceRequired) {
       const stallMs = (p.adapter && p.adapter.stallTimeout) || PANEL_STALL_MS;
       if (Date.now() - p.lastActivityAt > stallMs) {
         p.state = 'error';
         p.genStart = null;
+        resetChoiceState(p);
         setStatus(p.statusEl, '抓取超时（页面无进展）');
         setCardState(p, '抓取超时', 'err');
         p.rowBodyEl.className = 'row-body error';
@@ -495,6 +570,7 @@ async function pollOnce() {
     if (res.blocked) {
       p.state = 'error';
       p.genStart = null;
+      resetChoiceState(p);
       setStatus(p.statusEl, res.blocked + '（需人工）');
       setCardState(p, res.blocked, 'err');
       p.rowBodyEl.className = 'row-body error';
@@ -506,6 +582,12 @@ async function pollOnce() {
     if (res.pending) {
       p.stableCount = 0;
       p.staleCount = 0; // pending 说明页面有动静，陈旧计数清零，避免误杀慢思考/研究
+      const pendingText = cleanReply(res.text, currentQuestion);
+      const freshPendingText = pendingText && (!p.baselineText || pendingText !== p.baselineText);
+      if (freshPendingText) p.hasFreshReply = true;
+      if (p.hasFreshReply || p.choiceRequired) {
+        updateChoiceWaiting(p, res.choices, { pending: true, text: pendingText });
+      }
       if (p.state !== 'generating') {
         p.state = 'generating';
         p.genStart = Date.now();
@@ -516,16 +598,37 @@ async function pollOnce() {
       return;
     }
     const text = cleanReply(res.text, currentQuestion);
-    if (!text) return;
+    if (!text) {
+      if (p.choiceRequired) {
+        updateChoiceWaiting(p, res.choices, { text: '' });
+        updateProgress();
+      }
+      return;
+    }
     // 陈旧检测：抓到的仍是发送前的旧回复 → 本轮新回复还没到，绝不能判完成
-    if (p.baselineText && text === p.baselineText) {
+    const isBaseline = !!(p.baselineText && text === p.baselineText);
+    let choiceWaiting = false;
+    // 旧轮次遗留的选项不能在新问题刚发送时误报。只有文本已区别于发送前基线，
+    // 或该家此前已进入点选等待，才接受本轮选项状态。
+    if (!isBaseline) p.hasFreshReply = true;
+    if (p.hasFreshReply || p.choiceRequired) {
+      choiceWaiting = updateChoiceWaiting(p, res.choices, { text });
+    }
+    if (isBaseline) {
       p.stableCount = 0;
+      if (choiceWaiting || p.choiceRequired) {
+        // 等待点选期间页面可能仍显示上一条回复；不能按“陈旧回复”误杀。
+        p.staleCount = 0;
+        updateProgress();
+        return;
+      }
       p.staleCount += 1;
       // 持续陈旧超过容忍轮数：判定本轮未取到新答案，标记失败，避免拿旧回复充数/一直空等。
       // 默认 8 轮（约 24s）；适配器可用 staleMax 放宽（如 Kimi 联网研究要几分钟）
       const staleMax = (p.adapter && p.adapter.staleMax) || 8;
       if (p.staleCount >= staleMax && p.state !== 'error') {
         p.state = 'error';
+        resetChoiceState(p);
         // V5：抓取超时先探页面是否停在登录/验证（风控高发期的典型表现），
         // 是则归为「需人工验证」并给「去验证」入口（I3），否则按超时可重试
         const cat = await detectErrorCategory(p, '未取到本轮回复');
@@ -555,6 +658,16 @@ async function pollOnce() {
       p.rowBodyEl.className = 'row-body';
       p.rowBodyEl.textContent = text;
       if (!p.rowFullEl.hidden) renderRowFull(p); // I2：展开态下同步刷新全文
+    }
+    // 若刚从 sending 进入 generating，上面的“生成中”会覆盖待点选胶囊，重新应用。
+    if (choiceWaiting && p.choiceRequired) {
+      setStatus(p.statusEl, '等待手动点选选项');
+      setCardState(p, `待点选 ${p.choiceOptions.length} 项`, 'warn');
+    }
+    // 选项尚在 / 刚消失的确认期：绝不完成，等用户点选后的新回答。
+    if (choiceWaiting) {
+      updateProgress();
+      return;
     }
     // 连续多轮抓到相同文本才判完成：普通正文约 12s，超短噪声约 24s；
     // Kimi 计划式前奏（"我先……再……然后……"）延长到约 90s，给后文留出时间。
@@ -586,7 +699,7 @@ async function pollOnce() {
 // 超过 90s 提示"仍在生成"（tooltip 给出全屏查看入口），避免用户误判卡死
 setInterval(() => {
   for (const p of panels.values()) {
-    if (p.state !== 'generating' || !p.genStart) continue;
+    if (p.state !== 'generating' || !p.genStart || p.choiceRequired) continue;
     const s = Math.floor((Date.now() - p.genStart) / 1000);
     if (s >= 90) {
       setCardState(p, `仍在生成 ${s}s`, 'warn');
@@ -625,6 +738,10 @@ function updateProgress() {
   const scope = roundScope();
   const counts = { idle: 0, sending: 0, generating: 0, done: 0, error: 0 };
   for (const p of scope) counts[p.state] += 1;
+  const choices = scope
+    .filter((p) => p.choiceRequired)
+    .map((p) => ({ id: p.adapter.id, name: p.adapter.name, options: p.choiceOptions || [] }));
+  counts.choiceRequired = choices.length;
   const total = scope.length;
   if (counts.idle === total) {
     progressText.textContent = '尚未开始';
@@ -633,6 +750,7 @@ function updateProgress() {
       `已完成 ${counts.done}/${total}` +
       (counts.generating ? ` · 生成中 ${counts.generating}` : '') +
       (counts.sending ? ` · 发送中 ${counts.sending}` : '') +
+      (choices.length ? ` · 待点选 ${choices.length}` : '') +
       (counts.error ? ` · 失败 ${counts.error}（可跳过）` : '');
   }
   // >3 家交卷即可提前总结；整轮全部到终态后，有 1 家交卷也可总结（兼容只选少数几家）
@@ -662,7 +780,7 @@ function updateProgress() {
 
   // 服务编排：若正有 HTTP/agent 触发的轮次在跑，顺带上报进度
   if (activeServiceRequestId) {
-    roundtable.reportServiceProgress({ requestId: activeServiceRequestId, total, ...counts });
+    roundtable.reportServiceProgress({ requestId: activeServiceRequestId, total, ...counts, choices });
   }
 
   checkRoundSettled();
@@ -707,11 +825,18 @@ function roundScope() {
 // 所有面板到终态会提前返回，简单轮次不受影响。
 function waitForRoundComplete(timeoutMs = 900000, gen = serviceGen) {
   return new Promise((resolve) => {
-    const start = Date.now();
+    let activeWaitedMs = 0;
+    let lastTick = Date.now();
     const timer = setInterval(() => {
+      const now = Date.now();
+      const delta = now - lastTick;
+      lastTick = now;
       if (gen !== serviceGen) return (clearInterval(timer), resolve()); // 已被超时复位
+      // 多家任一仍在等点选时暂停整轮计时；点选后从剩余额度继续。
+      const waitingChoice = roundScope().some((p) => p.choiceRequired);
+      if (!waitingChoice) activeWaitedMs += delta;
       const terminal = roundScope().every((p) => p.state === 'done' || p.state === 'error');
-      if (terminal || Date.now() - start > timeoutMs) {
+      if (terminal || activeWaitedMs > timeoutMs) {
         clearInterval(timer);
         resolve();
       }
@@ -727,6 +852,9 @@ function collectReplies() {
     state: p.state,
     text: p.reply || '',
     attachDropped: !!p.attachDropped, // 该家附件半路被放弃（纯文本回答），调用方可标注
+    actionRequired: !!p.choiceRequired,
+    actionType: p.choiceRequired ? 'choice' : '',
+    choiceOptions: p.choiceRequired ? [...(p.choiceOptions || [])] : [],
   }));
 }
 

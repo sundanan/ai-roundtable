@@ -118,6 +118,7 @@ for (const adapter of ADAPTERS) {
       <span class="row-name">${adapter.name}</span>
       <span class="row-state">待发送</span>
       <button class="mini row-verify" hidden title="全屏打开该家完成登录/验证，回来后自动补发">🛡 去验证</button>
+      <button class="mini row-choice" hidden title="全屏打开该家，手动点选按钮/卡片；选择后继续抓取后续回答">👆 去点选</button>
       <button class="mini row-resend" title="仅重发该家（不影响其他家）">↻</button>
       <span class="row-caret" title="展开 / 收起回复全文">›</span>
     </div>
@@ -152,6 +153,12 @@ for (const adapter of ADAPTERS) {
     setCardState(entry, '🛡 去验证中…', 'warn');
     focusPanel(adapter.id);
   });
+  // 交互选项：只打开对应页面让用户亲自点选，不代点、不重发问题；
+  // 收起面板后轮询仍在运行，检测到后续回答会自动继续。
+  row.querySelector('.row-choice').addEventListener('click', (e) => {
+    e.stopPropagation();
+    focusPanel(adapter.id);
+  });
   rowsEl.appendChild(row);
 
   const entry = {
@@ -166,6 +173,11 @@ for (const adapter of ADAPTERS) {
     rowStateEl: row.querySelector('.row-state'),
     rowResendBtn: row.querySelector('.row-resend'),
     rowVerifyBtn: row.querySelector('.row-verify'),
+    rowChoiceBtn: row.querySelector('.row-choice'),
+    choiceRequired: false,
+    choiceOptions: [],
+    choiceNotified: false,
+    choiceWaitStartedAt: null,
     rowBodyEl: row.querySelector('.row-body'),
     rowFullEl: row.querySelector('.row-full'),
     rowCaretEl: row.querySelector('.row-caret'),
@@ -369,6 +381,11 @@ function setCardState(p, text, cls, errCat) {
     p.rowVerifyBtn.hidden = !(failed && cat === 'risk');
     if (!(failed && cat === 'risk')) p.pendingVerifyResend = false;
   }
+  if (p.rowChoiceBtn) {
+    // 选项提醒优先由 engine 的 setChoiceRequired 控制；普通状态刷新不能把它藏掉。
+    p.rowChoiceBtn.hidden = !p.choiceRequired;
+  }
+  p.row.classList.toggle('choice-waiting', !!p.choiceRequired && !failed);
 }
 
 // ================= I2：回复行就地展开全文（手风琴） =================

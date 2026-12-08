@@ -482,6 +482,10 @@ button:active {
 .row-state.ok { color: var(--ok); background: var(--ok-soft); }
 .row-state.warn { color: var(--warn); background: var(--warn-soft); }
 .row-state.err { color: var(--err); background: var(--err-soft); }
+/* 待点选不是失败：橙色提示需要人工，但不能出现红色错误/重发语义 */
+.row.choice-waiting,
+.row.choice-waiting:hover { border-color: var(--warn); }
+.row.choice-waiting .row-state { color: var(--warn); background: var(--warn-soft); }
 
 /* 单家重发：平时是小 ↻；失败时实心红「↻ 重发」放大显示 */
 .row-resend.urgent {
@@ -513,6 +517,25 @@ button:active {
   white-space: nowrap;
 }
 .row-verify:hover { border-color: var(--warn); filter: brightness(1.1); }
+
+/* 「去点选」：与去验证同为人工入口，但用蓝色区分正常交互等待 */
+.row-choice {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  padding: 3px 10px;
+  font-size: 11px;
+  white-space: nowrap;
+  animation: choice-pulse 2s ease-in-out infinite;
+}
+.row-choice:hover { border-color: var(--accent-hover); filter: brightness(1.08); }
+@keyframes choice-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--accent-soft); }
+  50% { box-shadow: 0 0 0 3px var(--accent-soft); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .row-choice { animation: none; }
+}
 
 .row-caret {
   color: var(--text-dim);

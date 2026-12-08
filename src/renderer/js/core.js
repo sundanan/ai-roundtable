@@ -253,6 +253,11 @@ function buildScrapeScript(adapter, question) {
     question: (question || '').trim(),
     watchStop: !!adapter.watchStop,
     stopSelectors: adapter.stopSelectors || [],
+    // 选项交互可能出现在多家：默认启用通用识别；站点误报时可显式 detectChoices:false。
+    detectChoices: adapter.detectChoices !== false,
+    choiceContainerSelectors: adapter.choiceContainerSelectors || [],
+    choiceContextPattern: CHOICE_CONTEXT_SOURCE,
+    choiceExcludeLabels: CHOICE_EXCLUDE_LABELS,
     pruneSelectors: adapter.pruneSelectors || [],
     // strictResponse：只用适配器专属选择器，跳过通用兜底。
     // 适用于「兜底选择器会误中首页元素」的站点：MiMo 首页示例问题按钮类名含 message，
@@ -293,6 +298,57 @@ function buildScrapeScript(adapter, question) {
         if (r.width > 0 && r.height > 0) return true;
       }
       return false;
+    }
+    // MiniMax 等 Agent 会在回复末尾给可点击的方案/澄清卡片。只收集最新回复容器内
+    // 的按钮/卡片，且必须同时出现明确选择语境；不自动点击、不替用户决定。
+    // 普通正文里的 A/B/C 或“技术选型应选择……”不会仅因出现 button 就触发。
+    function detectChoices(root) {
+      if (!cfg.detectChoices || !root) return [];
+      var contextText = String(root.innerText || root.textContent || '').slice(-1200);
+      var contextRe = new RegExp(cfg.choiceContextPattern, 'i');
+      var hasChoiceContext = contextRe.test(contextText);
+      var choiceSels = [
+        'button', '[role="button"]',
+        '[data-testid*="option" i]', '[data-testid*="choice" i]',
+        '[class*="option-card" i]', '[class*="choice-card" i]',
+        '[class*="quick-reply" i]', '[class*="interactive-option" i]'
+      ].join(',');
+      var candidates = root.querySelectorAll(choiceSels);
+      var out = [];
+      var seen = Object.create(null);
+      var excludeRe = new RegExp('^(?:' + cfg.choiceExcludeLabels.join('|') + ')$', 'i');
+      for (var ci = 0; ci < candidates.length; ci++) {
+        var el = candidates[ci];
+        try {
+          if (el.closest('[data-testid="message-actions"], [data-testid="message-feedback-actions"], ' +
+              '[data-testid*="message-actions" i], [data-testid*="feedback" i], ' +
+              '[data-testid*="suggest" i], [data-testid*="recommend" i], ' +
+              '[class*="suggest" i], [class*="recommend" i], ' +
+              '[data-testid="deliver-assets-card"], [data-testid="file-display"], ' +
+              '[data-testid*="asset" i], [class*="file-card" i], ' +
+              'textarea, input, [contenteditable="true"]')) continue;
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+          var label = String(el.innerText || el.textContent || el.getAttribute('aria-label') || '')
+            .replace(/\\s+/g, ' ').trim();
+          if (!label || label.length > 200) continue;
+          var compact = label.replace(/[\\s\\p{P}\\p{S}]/gu, '');
+          if (!compact || excludeRe.test(compact)) continue;
+          var rect = el.getBoundingClientRect();
+          if (rect.width < 24 || rect.height < 16 || rect.width > 640 || rect.height > 180) continue;
+          if (seen[compact]) continue;
+          seen[compact] = true;
+          var strong = !!el.closest('[data-testid*="option" i], [data-testid*="choice" i], ' +
+            '[class*="option-card" i], [class*="choice-card" i], ' +
+            '[class*="quick-reply" i], [class*="interactive-option" i]');
+          out.push({ label: label.slice(0, 200), strong: strong });
+          if (out.length >= 8) break;
+        } catch (e) {}
+      }
+      // 明确的 option/choice 组件可直接认定为选项；普通按钮则必须同时满足
+      // “请选择/你想哪个”等语境且至少两个候选，避免把文件/详情/操作键当选项。
+      var hasStrong = out.some(function (x) { return x.strong; });
+      if (!hasStrong && (!hasChoiceContext || out.length < 2)) return [];
+      return out.map(function (x) { return x.label; });
     }
     var sels = cfg.strict
       ? cfg.responseSelectors
@@ -335,8 +391,34 @@ function buildScrapeScript(adapter, question) {
       var nodes = collect(sels[i], true);
       if (!nodes.length) nodes = collect(sels[i], false); // 用户气泡启发式误伤时回退
       if (nodes.length) {
+        var liveReplyNode = nodes[nodes.length - 1];
+        var choiceRoot = liveReplyNode;
+        // 未配置专属容器时，优先限定在“该条助手消息”内；找不到则只检查回复节点
+        // 的直接父层。不能扫整个会话，否则历史选项/侧栏按钮会误报为当前待操作。
+        var messageContainer = liveReplyNode.closest(
+          '[data-testid*="message-item" i], [data-testid*="assistant-message" i], ' +
+          '[data-testid*="answer-message" i], [class*="message-item" i], ' +
+          '[class*="assistant-message" i], [class*="answer-item" i], [class*="reply-item" i]'
+        );
+        if (messageContainer) choiceRoot = messageContainer;
+        else if (liveReplyNode.parentElement) choiceRoot = liveReplyNode.parentElement;
+        if (cfg.choiceContainerSelectors.length) {
+          for (var cc = 0; cc < cfg.choiceContainerSelectors.length; cc++) {
+            try {
+              var containers = document.querySelectorAll(cfg.choiceContainerSelectors[cc]);
+              for (var cj = containers.length - 1; cj >= 0; cj--) {
+                if (containers[cj] === liveReplyNode || containers[cj].contains(liveReplyNode)) {
+                  choiceRoot = containers[cj];
+                  break;
+                }
+              }
+              if (choiceRoot !== liveReplyNode) break;
+            } catch (e) {}
+          }
+        }
+        var choices = detectChoices(choiceRoot);
         // 克隆后剔除推荐追问/建议等子树再取文本（如豆包的 suggest-message 列表）
-        var clone = nodes[nodes.length - 1].cloneNode(true);
+        var clone = liveReplyNode.cloneNode(true);
         try {
           var junk = clone.querySelectorAll(
             '[class*="suggest" i], [class*="recommend" i], [data-testid*="suggest" i], ' +
@@ -403,17 +485,24 @@ function buildScrapeScript(adapter, question) {
           holder.remove();
         }
         if (text.length < 2) continue; // 剪完没有答案内容 → 换下一个选择器/继续等待
-        if (text.length < 300 && PENDING.test(text)) return { ok: true, pending: true, text: '' };
+        if (text.length < 300 && PENDING.test(text)) {
+          return { ok: true, pending: true, text: '', choices: choices };
+        }
         // watchStop 家（智谱/Kimi/MiniMax/总结者）："停止生成"按钮仍可见 = 站点仍在生成，
         // 一律 pending。旧判据只保护 <200 字短文本——智谱深度思考的长推理流（>300 字）
         // 在流内停顿 ≥3 个轮询周期就被当成完整答案交卷（2026-08-27 实测 24 点题：
         // 626 字推理被当回复）。生成中不管文本多长都不能判完成；按钮消失后自然走稳定判卷。
-        if (stopVisible()) return { ok: true, pending: true, text: '' };
+        if (stopVisible()) return { ok: true, pending: true, text: '', choices: choices };
         // 长回复不静默截断：此前 8000 字硬截断会丢长答案尾部，展开全文/历史/导出/
         // 总结附录拿到的都是截断版；且截断后文本不再变化，可能被稳定判据提前交卷。
         // 仅留超高分母防异常页面 innerText 爆炸，超限显式带 truncated 标记由界面提示
         var MAX_REPLY_CHARS = 200000;
-        return { ok: true, text: text.slice(0, MAX_REPLY_CHARS), truncated: text.length > MAX_REPLY_CHARS };
+        return {
+          ok: true,
+          text: text.slice(0, MAX_REPLY_CHARS),
+          truncated: text.length > MAX_REPLY_CHARS,
+          choices: choices,
+        };
       }
     }
     return { ok: false, error: '未抓取到回复内容' };
@@ -422,6 +511,30 @@ function buildScrapeScript(adapter, question) {
 
 // 整条"回复"恰为界面标签/按钮文字的噪声：不是答案，返回空让轮询继续等待、
 // 最终按未取到处理（2026-08-18 实测：文心把「深度思考」模式切换按钮的 4 字标签当交卷答案）
+// 明确要求用户选择的语境。只看回复末尾 1200 字，避免长答案前半段讨论“选型”
+// 或用户原始问题中的“请选择”触发误报。
+const CHOICE_CONTEXT_SOURCE =
+  '(?:请|请你|请您|需要你|需要您|麻烦你|麻烦您|你可以|您可以|你想|您想|你希望|您希望|你要|您要)' +
+  '[^\\n]{0,30}?(?:选择|选一下|点选|挑选|确认|选一个|选哪|走哪|要哪)|' +
+  '(?:选择|点选|挑选)(?:以下|下列|一个|其中|合适的)|' +
+  '以下(?:选项|方案|方向)[^\\n]{0,20}(?:选择|点选|确认)|' +
+  '(?:点击|点按)(?:下方|下面|上述|回复下方)[^\\n]{0,30}(?:选项|方案|卡片)|' +
+  '回复(?:序号|数字|字母)[^\\n]{0,20}(?:选择|确认)';
+const CHOICE_CONTEXT_RE = new RegExp(CHOICE_CONTEXT_SOURCE, 'i');
+// 回复区常见操作键不是“选项”。匹配前会去空白和标点。
+const CHOICE_EXCLUDE_LABELS = [
+  '复制', '复制代码', '分享', '重新生成', '重试', '编辑', '删除', '收藏', '举报', '反馈',
+  '赞', '点赞', '点踩', '取消点赞', '取消点踩', '朗读', '听全文', '引用', '追问', '保存',
+  '导出', '下载', '打开', '打开文件', '查看详情', '更多', '全部已读', '关闭', '取消',
+  '确认', '发送', '上传', '附件', '运行', '停止', '深度研究', '文档', '构建应用', '表格',
+  '设计', '幻灯片', '思维导图', 'PPT', '3DMake',
+];
+
+function isChoiceContext(text) {
+  const tail = String(text || '').slice(-1200);
+  return CHOICE_CONTEXT_RE.test(tail);
+}
+
 const NOISE_LABELS = new Set([
   '深度思考', '深度思考中', '联网搜索', '全网搜索', '通知', '思考中', '生成中',
   '复制', '重新生成', '展开', '收起', '查看更多', '加载更多',
@@ -725,6 +838,8 @@ if (typeof module !== 'undefined' && module.exports) {
     buildLoginProbeScript,
     normText,
     cleanReply,
+    isChoiceContext,
+    CHOICE_EXCLUDE_LABELS,
     isPlanPrelude,
     requiredStableRounds,
     execInPanel,

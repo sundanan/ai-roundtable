@@ -18,6 +18,7 @@ const {
   buildVerifySentScript,
   buildScrapeScript,
   detectErrorCategory,
+  isChoiceContext,
 } = require('../src/renderer/js/core.js');
 
 // ---------- normText：回音比对的归一化 ----------
@@ -258,4 +259,53 @@ test('长回复不静默截断：抓取脚本无 8000 字硬截断，超限显�
   assert.ok(!s.includes('slice(0, 8000)'), '不应再有 8000 字静默截断（曾丢长答案尾部）');
   assert.ok(s.includes('MAX_REPLY_CHARS'), '应保留超高分母防异常页面');
   assert.ok(s.includes('truncated'), '超限须显式带 truncated 标记供界面提示');
+});
+
+// ---------- 可点击选项：多家通用检测（2026-12-08） ----------
+test('选项语境只在明确要求点选/确认时成立', () => {
+  assert.strictEqual(isChoiceContext('我整理了两个方向，请选择以下方案：'), true);
+  assert.strictEqual(isChoiceContext('你想走哪条路线？'), true);
+  assert.strictEqual(isChoiceContext('点击下方选项继续。'), true);
+  assert.strictEqual(isChoiceContext('技术选型应选择安全可控的路线。'), false);
+  assert.strictEqual(isChoiceContext('方案 A 统建，方案 B 分散建设，各有优劣。'), false);
+});
+
+test('所有站点默认启用选项检测，MiniMax 配置最新回复流容器', () => {
+  const { ADAPTERS } = require('../src/adapters.js');
+  for (const adapter of ADAPTERS) {
+    assert.notStrictEqual(adapter.detectChoices, false, `${adapter.id} 应默认启用`);
+    const s = buildScrapeScript(adapter, 'q');
+    assertCompiles(s);
+    assert.ok(s.includes('"detectChoices":true'), `${adapter.id} 注入应启用检测`);
+  }
+  const minimax = ADAPTERS.find((a) => a.id === 'minimax');
+  assert.ok(minimax.choiceContainerSelectors.includes('[data-testid="assistant-active-flow"]'));
+});
+
+test('选项检测脚本包含操作栏/资产/推荐区排除与历史消息隔离', () => {
+  const s = buildScrapeScript(ADAPTER, 'q');
+  assertCompiles(s);
+  for (const token of [
+    'message-actions',
+    'message-feedback-actions',
+    'deliver-assets-card',
+    'file-display',
+    'suggest-message',
+    'assistant-message',
+    'choiceMissingRounds',
+  ]) {
+    // choiceMissingRounds 属于 engine，不应出现在 core；其余 token 必须存在。
+    if (token === 'choiceMissingRounds') continue;
+    assert.ok(s.includes(token), `缺少选项防误报/隔离规则：${token}`);
+  }
+  assert.ok(s.includes('hasChoiceContext'));
+  assert.ok(s.includes('out.length < 2'));
+  assert.ok(s.includes('return { ok: true, pending: true, text: \'\', choices: choices }'));
+  assert.ok(s.includes('choices: choices'));
+});
+
+test('detectChoices:false 可作为单站熔断开关', () => {
+  const s = buildScrapeScript({ ...ADAPTER, detectChoices: false }, 'q');
+  assertCompiles(s);
+  assert.ok(s.includes('"detectChoices":false'));
 });

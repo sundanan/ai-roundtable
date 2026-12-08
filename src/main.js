@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { execFile } = require('child_process');
 const history = require('./history');
+const { applyRoundProgress } = require('./round-progress');
 // 适配器清单仅用于校验 /ask 的 sites 参数（纯配置，无 Electron 依赖，可安全 require）
 const { ADAPTERS } = require('./adapters');
 const VALID_SITE_IDS = new Set(ADAPTERS.map((a) => a.id));
@@ -118,11 +119,25 @@ function sendUiScale() {
 // 基本可判定 renderer 崩溃/卡死——若不主动释放，pendingRounds 永久非空，
 // HTTP 接口会一直 busy/429，整个服务卡死到重启。这里兜底清理并回报超时。
 const ROUND_WATCHDOG_MS = 25 * 60 * 1000;
+const CHOICE_WATCHDOG_EXTEND_MS = 5 * 60 * 1000;
+const CHOICE_WATCHDOG_MAX_MS = 2 * 60 * 60 * 1000;
 function armRoundWatchdog(requestId) {
   const pending = pendingRounds.get(requestId);
   if (!pending) return;
-  pending.watchdog = setTimeout(async () => {
+  const onWatchdog = async () => {
     if (!pendingRounds.has(requestId)) return; // 已被正常回报清掉
+    // 用户可能离开页面、稍后才回来点选。renderer 已暂停轮次等待计时；主进程
+    // 不能仍按固定 25 分钟强杀。只要最近一次进度仍有待点选，就分段续租，
+    // 最多额外等待 2 小时；用户手动停止或点选后恢复正常计时。
+    const choiceCount = pending.progress && Array.isArray(pending.progress.choices)
+      ? pending.progress.choices.length : 0;
+    const progressFresh = pending.progressAt && Date.now() - pending.progressAt < 120000;
+    if (choiceCount > 0 && progressFresh && (pending.choiceGraceMs || 0) < CHOICE_WATCHDOG_MAX_MS) {
+      pending.choiceGraceMs = (pending.choiceGraceMs || 0) + CHOICE_WATCHDOG_EXTEND_MS;
+      console.log(`[watchdog] ${choiceCount} 家等待人工点选，轮次 ${requestId} 延长 5 分钟（累计 ${pending.choiceGraceMs / 60000} 分钟）`);
+      pending.watchdog = setTimeout(onWatchdog, CHOICE_WATCHDOG_EXTEND_MS);
+      return;
+    }
     console.error(`[watchdog] 轮次 ${requestId} 超过 ${ROUND_WATCHDOG_MS / 60000} 分钟未回报，强制释放 busy`);
     // renderer 侧旧轮次可能仍在等回复/总结：先复位（停止轮询、跳过总结、不再回报
     // 旧轮），否则排队轮次下发后会被 renderer 的 busy 守卫拒掉
@@ -136,7 +151,9 @@ function armRoundWatchdog(requestId) {
       status: 504,
       message: `本轮处理超时（${ROUND_WATCHDOG_MS / 60000} 分钟未回报），请重试`,
     });
-  }, ROUND_WATCHDOG_MS);
+  };
+  if (pending.watchdog) clearTimeout(pending.watchdog);
+  pending.watchdog = setTimeout(onWatchdog, ROUND_WATCHDOG_MS);
 }
 function clearRoundWatchdog(requestId) {
   const pending = pendingRounds.get(requestId);
@@ -360,7 +377,20 @@ const httpServer = http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url.startsWith('/ask/status')) {
       const u = new URL('http://x' + req.url);
       const id = u.searchParams.get('id') || '';
-      if (pendingRounds.has(id)) return jsonResponse(res, 200, { ok: true, state: 'running' });
+      const pending = pendingRounds.get(id);
+      if (pending) {
+        const progress = pending.progress || {};
+        return jsonResponse(res, 200, {
+          ok: true,
+          state: 'running',
+          done: progress.done || 0,
+          total: progress.total || 0,
+          generating: progress.generating || 0,
+          error: progress.error || 0,
+          choiceRequired: progress.choiceRequired || 0,
+          choices: Array.isArray(progress.choices) ? progress.choices : [],
+        });
+      }
       if (askQueue.some((q) => q.requestId === id)) return jsonResponse(res, 200, { ok: true, state: 'queued' });
       const found = history.query('', 10000).find((e) => e.id === id);
       if (found) return jsonResponse(res, 200, { ok: true, state: 'done', item: found });
@@ -508,7 +538,20 @@ ipcMain.on('service:diag', (_event, round) => {
 // 3s 轮询期间进度几乎总是不变，内容相同不重复打印（曾一日 1200+ 行重复进度）
 let lastProgressLine = '';
 ipcMain.on('service:progress', (_event, data) => {
-  const line = `进度 done=${data.done}/${data.total} 生成中=${data.generating} 失败=${data.error}`;
+  if (!data || typeof data !== 'object') return;
+  const choices = Array.isArray(data.choices) ? data.choices : [];
+  if (data.requestId) {
+    const pending = pendingRounds.get(data.requestId);
+    if (pending) {
+      const transition = applyRoundProgress(pending, data, choices);
+      if (transition.restartWatchdog) armRoundWatchdog(data.requestId);
+    }
+  }
+  const choiceText = choices
+    .map((c) => `${c && c.name || '未知站点'}(${Array.isArray(c && c.options) ? c.options.join('/') : ''})`)
+    .join('；');
+  const line = `进度 done=${data.done || 0}/${data.total || 0} 生成中=${data.generating || 0} 失败=${data.error || 0}` +
+    (choices.length ? ` 待点选=${choiceText}` : '');
   if (line === lastProgressLine) return;
   lastProgressLine = line;
   console.log(`[service] ${line}`);
