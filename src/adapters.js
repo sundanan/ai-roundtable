@@ -260,19 +260,28 @@ const ADAPTERS = [
   {
     id: 'mimo',
     name: 'MiMo',
-    url: 'https://aistudio.xiaomimimo.com/#/c',
+    url: 'https://mimo.mi.com/studio/#/c',
+    // MiMo 发送后会停在同一页面的 #/chat/<id>（hash 路由）。下轮回入口 #/c
+    // 只是同文档 hash 跳转，不触发 dom-ready；交给 resetPanelPage 改用
+    // loadURL 完成 + 输入框就绪探测，避免空等 45s 导致输入框长时间为空。
+    hashRouteReset: true,
     attach: { input: 'resident' }, // 附件：常驻文件框直塞
     // 小米 MiMo（Xiaomi MiMo Studio）。2026-08-23 登录后实测校准：
-    // - 需小米账号登录才能聊天，未登录点发送会跳 account.xiaomi.com 登录页（登录态在
-    //   persist:mimo 分区长期保存）；
+    // - 需小米账号登录才能聊天。登录态会过期：页面加载后常先显示「立即登录」，
+    //   此时点发送，站点会整页跳小米账号 SSO 再跳回工作室，问题随旧页面一起丢失
+    //   （2026-12-24 录制复现，曾表现为「已发送」后空等 7 分钟）。sendToPanel 识别到
+    //   页面被替换后，会在跳回的新页面上重新填值发送；小米账号凭据在 persist:mimo 分区保存；
     // - 输入框是无 id 的 textarea（Tailwind 类名无稳定标识），placeholder 随登录态变化；
-    // - 发送键无 aria/testid/类名标识，靠结构定位：输入区容器内最后一个按钮（纸飞机），
-    //   :has() 绑定 textarea 结构，不会误配侧栏/公告等按钮；
+    // - 旧版发送键可能没有稳定标识，靠输入区结构定位；2026-12 新版可优先使用
+    //   aria-label="发送消息" / data-track-id="home_send_btn"；
     // - 回复渲染在 CSS Modules 容器 Markdown_markdown__*（含稳定前缀）；
     // - strictResponse：首页示例问题按钮类名含 message，通用兜底 [class*="message"]
     //   会在发送阶段误抓示例文本（2026-08-23 实测三轮均误判完成），故只用专属选择器；
     // - 剪掉思考折叠条 Collapsible_*（"已深度思考"标签及展开的推理文本不算答案）。
     strictResponse: true,
+    // 2026-12-23 统信现场反馈 insertText 首选会导致 MiMo 输入框为空；
+    // MiMo 普通 textarea 对原生 setter + input 事件响应正常（实测按钮由禁用变可用）。
+    // 默认走原生填值，校验失败时 sendToPanel 会自动降级可信输入，两条路都保留。
     inputSelectors: [
       'textarea[placeholder]',
       'textarea',
@@ -280,7 +289,19 @@ const ADAPTERS = [
     // 2026-09-07 站点更新：加号/工具键排在发送键之前（同容器结构）——
     // sendPickLast 取最后一个启用的匹配（纸飞机发送键在最右），避免点到加号弹文件框
     sendPickLast: true,
+    // 输入框为空时不点发送：发送键禁用后，结构选择器的「取最后一个可用按钮」会落到
+    // 旁边的上传键上（2026-12-24 实测，补点发送误点 home_media_upload_btn）。
+    sendRequireInput: true,
+    // 发送成功的判据追加「进入 #/chat/ 会话路由」：输入框清空但页面仍在首页，
+    // 说明问题被站点丢弃，不能当成功（否则要空等到看门狗超时）。
+    sentUrlPattern: '#/chat/',
+    // 高置信度发送键单独成组，一旦命中就不混入翻译、上传等旧结构候选。
+    sendPrioritySelectors: [
+      'button[aria-label="发送消息"]',
+      '[data-track-id="home_send_btn"]',
+    ],
     sendSelectors: [
+      // 保留旧结构选择器兼容仍未改版的客户端页面。
       'div:has(> div > textarea) button[type="button"]',
       'div:has(> div > textarea) button:last-child',
       'button[class*="send" i]',

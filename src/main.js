@@ -4,6 +4,7 @@ const fs = require('fs');
 const { execFile } = require('child_process');
 const history = require('./history');
 const { applyRoundProgress } = require('./round-progress');
+const { scalePoint } = require('./input-coordinates');
 // 适配器清单仅用于校验 /ask 的 sites 参数（纯配置，无 Electron 依赖，可安全 require）
 const { ADAPTERS } = require('./adapters');
 const VALID_SITE_IDS = new Set(ADAPTERS.map((a) => a.id));
@@ -1072,6 +1073,14 @@ ipcMain.handle('click-at', (event, webContentsId, x, y) => {
   const wc = webContents.fromId(webContentsId);
   if (!wc) throw new Error('webview 尚未就绪');
   wc.focus();
+  // getBoundingClientRect 是 CSS 像素，sendInputEvent 使用宿主 DIP。
+  // 必须读取目标 webContents 的实际缩放；UOS 1440 宽屏下 zoom=4/3，
+  // 不换算会点到按钮左上方（2026-12-22 MiMo 现场事件实测）。
+  let zoom = 1;
+  try { zoom = wc.getZoomFactor(); } catch {}
+  const pt = scalePoint(x, y, zoom);
+  x = pt.x;
+  y = pt.y;
   // MiMo 等站点要求 hover 后点击才生效（2026-09-07 实测），统一先发 mouseMove。
   // 注意保持 down/up 同步连发：曾试过延迟 120ms 释放，与 focus() 时序交织后
   // 发送键点击反而不生效（2026-09-22 三阶段实测阶段2从未成功）；按压停留只对
@@ -1079,6 +1088,7 @@ ipcMain.handle('click-at', (event, webContentsId, x, y) => {
   wc.sendInputEvent({ type: 'mouseMove', x, y });
   wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
   wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+  return { ok: true, x, y, zoom };
 });
 
 // 总结 LLM 调用放在主进程，避开渲染进程的 CORS 限制

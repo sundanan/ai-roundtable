@@ -37,12 +37,22 @@ async function detectErrorCategory(p, hintText) {
 
 // ================= 注入脚本（在 webview 内执行） =================
 // 第一步：找输入框并准备接收文本。
-// textarea/input 用 JS 填值；contenteditable（Slate/Lexical 只认可信输入）只聚焦，
-// 文本由主进程 insertText 可信注入。
-function buildPrepareScript(adapter) {
-  const cfg = JSON.stringify({ inputSelectors: adapter.inputSelectors });
+// textarea/input 默认 JS 填值；适配器标记 preferTrustedInput 或填值校验失败时，
+// 选中文本并由主进程 insertText 可信注入；contenteditable 同样只聚焦后可信注入。
+function buildPrepareScript(adapter, forceTrusted = false, forceValue = false) {
+  const cfg = JSON.stringify({
+    inputSelectors: adapter.inputSelectors,
+    preferTrustedInput: !forceValue && (!!adapter.preferTrustedInput || !!forceTrusted),
+  });
   return `(function () {
     var cfg = ${cfg};
+    // 给当前文档打标。发送途中若页面被整页替换（站点登录跳转、自刷新），标记随旧文档
+    // 一起消失，后续各步校验据此区分「输入框因换页而清空」与「已发送」。
+    var docId = null;
+    try {
+      window.__rtDocId = window.__rtDocId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
+      docId = window.__rtDocId;
+    } catch (e) {}
     function visible(el) {
       if (!el) return false;
       var r = el.getBoundingClientRect();
@@ -62,7 +72,12 @@ function buildPrepareScript(adapter) {
     var tag = input.tagName;
     if (tag === 'TEXTAREA' || tag === 'INPUT') {
       input.focus();
-      return { ok: true, mode: 'value' };
+      if (cfg.preferTrustedInput) {
+        // 选中旧内容：后续可信 insertText 会替换选区，失败重试不会重复追加。
+        try { input.select(); } catch (e) {}
+        return { ok: true, mode: 'trusted-value', docId: docId };
+      }
+      return { ok: true, mode: 'value', docId: docId };
     }
     input.click();
     input.focus();
@@ -79,15 +94,36 @@ function buildPrepareScript(adapter) {
     range.collapse(false);
     sel.removeAllRanges();
     sel.addRange(range);
-    return { ok: true, mode: 'trusted' };
+    return { ok: true, mode: 'trusted', docId: docId };
   })()`;
 }
 
+// 发送各步共用的两道闸门（注入到点击/定位脚本里）：
+//  - docId：与准备输入框时打的文档标记不一致＝页面已被整页替换，停止后续点击；
+//  - requireInput：输入框为空时不点发送。按结构定位发送键的站点（MiMo）在输入为空时
+//    发送键禁用，「取最后一个可用按钮」会落到上传/工具键上（2026-12-24 实测点到上传键）。
+const SEND_GUARD_HELPERS = `function replacedDoc() {
+    return !!(cfg.docId && (!window.__rtDocId || window.__rtDocId !== cfg.docId));
+  }
+  function emptyInput() {
+    var list = cfg.inputSelectors || [];
+    var input = null;
+    for (var i = 0; i < list.length && !input; i++) {
+      try { input = document.querySelector(list[i]); } catch (e) {}
+    }
+    if (!input) return false; // 未定位到输入框时不拦截，沿用原流程
+    var tag = input.tagName;
+    var text = (tag === 'TEXTAREA' || tag === 'INPUT') ? input.value : input.innerText;
+    return !String(text || '').trim();
+  }`;
+
 // 第二步（textarea/input 模式）：JS 填值
-function buildFillScript(text) {
-  const cfg = JSON.stringify({ text });
+function buildFillScript(text, docId) {
+  const cfg = JSON.stringify({ text, docId: docId || '' });
   return `(function () {
     var cfg = ${cfg};
+    ${SEND_GUARD_HELPERS}
+    if (replacedDoc()) return { ok: false, docReplaced: true, error: 'doc-replaced' };
     var input = document.activeElement;
     if (!input || (input.tagName !== 'TEXTAREA' && input.tagName !== 'INPUT')) {
       input = document.querySelector('textarea') || document.querySelector('input[type="text"]');
@@ -103,23 +139,24 @@ function buildFillScript(text) {
 }
 
 // 第三步：轮询等待发送按钮激活并点击（输入后按钮常是异步激活）
-function buildClickSendScript(adapter) {
-  const cfg = JSON.stringify({ sendSelectors: adapter.sendSelectors, sendPickLast: !!adapter.sendPickLast });
+function buildClickSendScript(adapter, docId) {
+  const cfg = JSON.stringify({
+    sendSelectors: adapter.sendSelectors,
+    sendPrioritySelectors: adapter.sendPrioritySelectors || [],
+    sendPickLast: !!adapter.sendPickLast,
+    inputSelectors: adapter.inputSelectors || [],
+    requireInput: !!adapter.sendRequireInput,
+    docId: docId || '',
+  });
   return `(async function () {
     var cfg = ${cfg};
+    ${SEND_GUARD_HELPERS}
+    if (replacedDoc()) return { ok: false, docReplaced: true, error: 'doc-replaced' };
+    if (cfg.requireInput && emptyInput()) return { ok: false, error: 'input-empty' };
     function visible(el) {
       if (!el) return false;
       var r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
-    }
-    function find(list) {
-      for (var i = 0; i < list.length; i++) {
-        try {
-          var els = Array.prototype.slice.call(document.querySelectorAll(list[i]));
-          for (var j = 0; j < els.length; j++) if (visible(els[j])) return els[j];
-        } catch (e) {}
-      }
-      return null;
     }
     function enabled(btn) {
       return btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
@@ -145,11 +182,17 @@ function buildClickSendScript(adapter) {
     }
     var btn = null;
     for (var t = 0; t < 12; t++) {
-      var cands = findAll(sendList).filter(function (b) { return enabled(b); });
+      // 明确的高置信度发送键优先，避免旧结构选择器把翻译/上传等工具键混入。
+      var priority = findAll(cfg.sendPrioritySelectors).filter(function (b) { return enabled(b); });
+      // 无高置信度命中时保留原有选择器顺序：sendPickLast 依赖这一顺序，
+      // 不要按元素去重后把首次出现位置保留下来，否则末尾可能让给工具键。
+      var cands = priority.length
+        ? priority
+        : findAll(sendList).filter(function (b) { return enabled(b); });
       if (cands.length) {
         btn = cfg.sendPickLast ? cands[cands.length - 1] : cands[0];
         btn.click();
-        return { ok: true, via: 'button' };
+        return { ok: true, via: 'button', aria: btn.getAttribute('aria-label') || '' };
       }
       await new Promise(function (r) { setTimeout(r, 200); });
     }
@@ -158,23 +201,24 @@ function buildClickSendScript(adapter) {
 }
 
 // 发送按钮定位（供可信鼠标点击）：返回按钮中心坐标
-function buildSendRectScript(adapter) {
-  const cfg = JSON.stringify({ sendSelectors: adapter.sendSelectors, sendPickLast: !!adapter.sendPickLast });
+function buildSendRectScript(adapter, docId) {
+  const cfg = JSON.stringify({
+    sendSelectors: adapter.sendSelectors,
+    sendPrioritySelectors: adapter.sendPrioritySelectors || [],
+    sendPickLast: !!adapter.sendPickLast,
+    inputSelectors: adapter.inputSelectors || [],
+    requireInput: !!adapter.sendRequireInput,
+    docId: docId || '',
+  });
   return `(function () {
     var cfg = ${cfg};
+    ${SEND_GUARD_HELPERS}
+    if (replacedDoc()) return { ok: false, docReplaced: true, error: 'doc-replaced' };
+    if (cfg.requireInput && emptyInput()) return { ok: false, error: 'input-empty' };
     function visible(el) {
       if (!el) return false;
       var r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
-    }
-    function find(list) {
-      for (var i = 0; i < list.length; i++) {
-        try {
-          var els = Array.prototype.slice.call(document.querySelectorAll(list[i]));
-          for (var j = 0; j < els.length; j++) if (visible(els[j])) return els[j];
-        } catch (e) {}
-      }
-      return null;
     }
     function enabled(btn) {
       return btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
@@ -188,11 +232,31 @@ function buildSendRectScript(adapter) {
       '[data-testid*="send" i]', '[aria-label*="发送" i]', '[aria-label*="Send" i]',
       'a[class*="send" i]', '[class*="send-btn" i]', '[class*="sendBtn" i]'
     ]);
-    var cands = findAll(sendList).filter(function (b) { return enabled(b); });
-    if (!cands.length) return { ok: false };
+    function findAll(list) {
+      var out = [];
+      for (var i = 0; i < list.length; i++) {
+        try {
+          var els = Array.prototype.slice.call(document.querySelectorAll(list[i]));
+          for (var j = 0; j < els.length; j++) if (visible(els[j])) out.push(els[j]);
+        } catch (e) {}
+      }
+      return out;
+    }
+    // 与 buildClickSendScript 使用同一优先级和候选顺序。
+    var priority = findAll(cfg.sendPrioritySelectors).filter(function (b) { return enabled(b); });
+    var cands = priority.length
+      ? priority
+      : findAll(sendList).filter(function (b) { return enabled(b); });
+    if (!cands.length) return { ok: false, error: 'no-enabled-send-button' };
     var btn = cfg.sendPickLast ? cands[cands.length - 1] : cands[0];
     var r = btn.getBoundingClientRect();
-    return { ok: true, x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    return {
+      ok: true,
+      x: r.x + r.width / 2,
+      y: r.y + r.height / 2,
+      aria: btn.getAttribute('aria-label') || '',
+      track: btn.getAttribute('data-track-id') || ''
+    };
   })()`;
 }
 
@@ -202,6 +266,7 @@ function buildVerifyFilledScript(adapter, text) {
   const cfg = JSON.stringify({ inputSelectors: adapter.inputSelectors, text });
   return `(function () {
     var cfg = ${cfg};
+    var docId = (typeof window !== 'undefined' && window.__rtDocId) || null;
     function find(list) {
       for (var i = 0; i < list.length; i++) {
         try {
@@ -212,20 +277,31 @@ function buildVerifyFilledScript(adapter, text) {
       return null;
     }
     var input = find(cfg.inputSelectors) || find(['textarea', '[contenteditable="true"]']);
-    if (!input) return { filled: false };
+    if (!input) return { filled: false, docId: docId };
     var tag = input.tagName;
-    var content = ((tag === 'TEXTAREA' || tag === 'INPUT') ? input.value : input.innerText) || '';
-    content = content.trim();
+    var rawContent = ((tag === 'TEXTAREA' || tag === 'INPUT') ? input.value : input.innerText) || '';
+    var content = rawContent.trim();
     // 长度阈值放宽到一半：contenteditable 的 innerText 与原文存在换行/空白差异
-    return { filled: content.length > 0 && content.length >= Math.min(cfg.text.trim().length, 100) * 0.5 };
+    return {
+      filled: content.length > 0 && content.length >= Math.min(cfg.text.trim().length, 100) * 0.5,
+      length: content.length,
+      docId: docId
+    };
   })()`;
 }
 
-// 发送是否生效的判据：输入框被清空（各站发送后都会清空输入框）
+// 发送是否生效的判据：输入框被清空（各站发送后都会清空输入框）。
+// 适配器可用 sentUrlPattern 追加条件（如 MiMo 要求发送后进入 #/chat/ 会话路由）：
+// 输入框空了但页面仍停在首页，说明问题被站点丢弃，不能当成功。
+// docId 回传当前文档标记，供调用方识别「发送途中页面被整页替换」。
 function buildVerifySentScript(adapter) {
-  const cfg = JSON.stringify({ inputSelectors: adapter.inputSelectors });
+  const cfg = JSON.stringify({
+    inputSelectors: adapter.inputSelectors,
+    sentUrlPattern: adapter.sentUrlPattern || '',
+  });
   return `(function () {
     var cfg = ${cfg};
+    var docId = (typeof window !== 'undefined' && window.__rtDocId) || null;
     function find(list) {
       for (var i = 0; i < list.length; i++) {
         try {
@@ -236,10 +312,12 @@ function buildVerifySentScript(adapter) {
       return null;
     }
     var input = find(cfg.inputSelectors) || find(['textarea', '[contenteditable="true"]']);
-    if (!input) return { sent: false };
+    if (!input) return { sent: false, docId: docId };
     var tag = input.tagName;
     var text = (tag === 'TEXTAREA' || tag === 'INPUT') ? input.value : input.innerText;
-    return { sent: !text || !text.trim() };
+    text = text || '';
+    var urlOk = !cfg.sentUrlPattern || String(location.href).indexOf(cfg.sentUrlPattern) !== -1;
+    return { sent: !text.trim() && urlOk, valueLength: text.trim().length, docId: docId, urlOk: urlOk };
   })()`;
 }
 
@@ -679,71 +757,165 @@ function sleep(ms) {
 
 // 单家发送：准备输入框 → 注入文本 → 校验已填入 → JS点发送 → 验证；不行则可信鼠标点击 → 验证；
 // 再不行可信回车 → 验证。部分站点（如豆包）程序化 click 无效，必须可信事件。
+// 坐标定位与按钮点击使用同一套候选顺序，避免两条降级路径选中不同按钮。
+//
+// 发送途中页面可能被整页替换。MiMo 实测（2026-12-24 录制复现）：登录态过期时点发送，
+// 站点自己跳小米账号 SSO 再跳回工作室，问题随旧页面一起丢失；跳回的新页面输入框
+// 同样是空的，旧逻辑把「输入框为空」当成已发送，随后空等 7 分钟超时。
+// 现在每一步都核对文档标记：发现被替换就不再在新页面上继续点击（否则「补点发送」
+// 会落到上传等工具键），改为等新页面就绪后重新填值发送。
+const SEND_MAX_RESTARTS = 2;
 async function sendToPanel(adapter, webview, text) {
-  const prep = await execInPanel(webview, buildPrepareScript(adapter));
+  let res = null;
+  let restarts = 0;
+  for (;; restarts++) {
+    res = await sendToPanelOnce(adapter, webview, text, restarts > 0);
+    if (!res || !res.docReplaced || restarts >= SEND_MAX_RESTARTS) break;
+  }
+  if (res && res.docReplaced) {
+    return { ok: false, error: '发送途中页面反复跳转/重载，问题未发出', detail: { restarts } };
+  }
+  if (res && res.ok && restarts > 0) res.restarts = restarts;
+  return res;
+}
+
+async function sendToPanelOnce(adapter, webview, text, waitReady) {
+  let prep = null;
+  if (waitReady) {
+    // 新文档需要时间启动（MiMo 登录跳回后约 5~6s 才出现输入框）：轮询准备，最多 20s
+    for (let w = 0; w < 40; w++) {
+      prep = await execInPanel(webview, buildPrepareScript(adapter)).catch(() => null);
+      if (prep && prep.ok) break;
+      await sleep(500);
+    }
+  } else {
+    prep = await execInPanel(webview, buildPrepareScript(adapter));
+  }
   if (!prep || !prep.ok) return prep || { ok: false, error: '准备失败' };
 
   const wcId = webview.getWebContentsId();
+  const docId = prep.docId || null;
+  // 校验结果携带的文档标记与准备时不一致（或缺失）＝这一步已落在另一份文档上
+  const replaced = (r) => !!(docId && r && typeof r === 'object' && 'docId' in r && r.docId !== docId);
+  const replacedResult = (stage) => ({ ok: false, docReplaced: true, error: '发送途中页面跳转/重载', detail: { stage } });
+
+  let inputMode = prep.mode;
+  let filled = null;
   if (prep.mode === 'value') {
-    const fill = await execInPanel(webview, buildFillScript(text));
+    const fill = await execInPanel(webview, buildFillScript(text, docId));
+    if (replaced(fill)) return replacedResult('fill');
     if (!fill || !fill.ok) return fill || { ok: false, error: '填值失败' };
-  } else {
+    // 受控 textarea 可能出现 DOM value 已变、站点状态未更新的情况。先核对，
+    // 异常时改用可信输入；不能只凭 value setter 返回 ok 就继续点发送。
+    filled = await execInPanel(webview, buildVerifyFilledScript(adapter, text)).catch(() => null);
+    if (replaced(filled)) return replacedResult('fill-verify');
+    if (filled && !filled.filled) {
+      inputMode = 'trusted-value';
+      await execInPanel(webview, buildPrepareScript(adapter, true)).catch(() => null);
+      await sleep(200);
+      // 统一在下方可信输入分支注入一次，避免这里与分支入口重复 insertText。
+    }
+  }
+  if (inputMode === 'trusted-value' || inputMode === 'trusted') {
     await roundtable.insertText(wcId, text);
     await sleep(300);
     // 可信注入后确认内容真进了编辑器；没进去就重新聚焦再注入一次
-    const filled = await execInPanel(webview, buildVerifyFilledScript(adapter, text)).catch(() => null);
+    filled = await execInPanel(webview, buildVerifyFilledScript(adapter, text)).catch(() => null);
+    if (replaced(filled)) return replacedResult('trusted-fill');
     if (filled && !filled.filled) {
-      await execInPanel(webview, buildPrepareScript(adapter)).catch(() => null);
+      await execInPanel(webview, buildPrepareScript(adapter, true)).catch(() => null);
       await sleep(300);
       await roundtable.insertText(wcId, text);
+      await sleep(300);
+      filled = await execInPanel(webview, buildVerifyFilledScript(adapter, text)).catch(() => null);
+      if (replaced(filled)) return replacedResult('trusted-fill-retry');
+    }
+    // 某些 Linux 桌面/输入法环境下 insertText 可能静默无效。MiMo 等普通
+    // textarea 仍可使用原生 setter + input 事件，因此可信路径失败后再兜底，
+    // 不要只重复同一失败方式。contenteditable 的 prep 不会返回 value，自动跳过。
+    if (!filled || !filled.filled) {
+      const valuePrep = await execInPanel(webview, buildPrepareScript(adapter, false, true)).catch(() => null);
+      if (valuePrep && valuePrep.mode === 'value') {
+        const fill = await execInPanel(webview, buildFillScript(text, docId)).catch(() => null);
+        if (fill && fill.ok) {
+          await sleep(300);
+          const valueFilled = await execInPanel(webview, buildVerifyFilledScript(adapter, text)).catch(() => null);
+          if (valueFilled && valueFilled.filled) {
+            filled = valueFilled;
+            inputMode = 'value-fallback';
+          }
+        }
+      }
     }
   }
 
   const verify = () => execInPanel(webview, buildVerifySentScript(adapter)).catch(() => null);
 
   // 1) 程序化点击
-  const click = await execInPanel(webview, buildClickSendScript(adapter));
+  const click = await execInPanel(webview, buildClickSendScript(adapter, docId))
+    .catch(() => null);
+  if (replaced(click)) return replacedResult('click');
   if (click && click.ok) {
     await sleep(2000);
     const v = await verify();
-    if (v && v.sent) return { ok: true, via: 'button' };
+    if (replaced(v)) return replacedResult('click-verify');
+    if (v && v.sent) return { ok: true, via: 'button', inputMode };
   }
 
   // 2) 可信鼠标点击发送按钮
-  const rect = await execInPanel(webview, buildSendRectScript(adapter)).catch(() => null);
+  const rect = await execInPanel(webview, buildSendRectScript(adapter, docId)).catch(() => null);
+  if (replaced(rect)) return replacedResult('rect');
   if (rect && rect.ok) {
     await roundtable.clickAt(wcId, rect.x, rect.y);
     await sleep(2000);
     const v = await verify();
-    if (v && v.sent) return { ok: true, via: 'trusted-click' };
+    if (replaced(v)) return replacedResult('trusted-click-verify');
+    if (v && v.sent) return { ok: true, via: 'trusted-click', inputMode };
   }
 
   // 3) 可信回车
   await roundtable.sendEnter(wcId);
   await sleep(1500);
   const v = await verify();
-  if (v && v.sent) return { ok: true, via: 'enter' };
+  if (replaced(v)) return replacedResult('enter-verify');
+  if (v && v.sent) return { ok: true, via: 'enter', inputMode };
 
   // 4) 附件可能仍在上传：站点在此期间静默吞掉发送。等 5 秒再补一轮点击
   //    （2026-09-22 deepseek/minimax/mimo 实测：附件就绪后同一按钮即可发出）
   await sleep(5000);
-  const click2 = await execInPanel(webview, buildClickSendScript(adapter)).catch(() => null);
+  const click2 = await execInPanel(webview, buildClickSendScript(adapter, docId)).catch(() => null);
+  if (replaced(click2)) return replacedResult('click-retry');
   if (click2 && click2.ok) {
     await sleep(2000);
     const v2 = await verify();
-    if (v2 && v2.sent) return { ok: true, via: 'button-retry' };
+    if (replaced(v2)) return replacedResult('click-retry-verify');
+    if (v2 && v2.sent) return { ok: true, via: 'button-retry', inputMode };
   }
-  const rect2 = await execInPanel(webview, buildSendRectScript(adapter)).catch(() => null);
+  const rect2 = await execInPanel(webview, buildSendRectScript(adapter, docId)).catch(() => null);
+  if (replaced(rect2)) return replacedResult('rect-retry');
   if (rect2 && rect2.ok) {
     await roundtable.clickAt(wcId, rect2.x, rect2.y);
     await sleep(2000);
     const v2 = await verify();
-    if (v2 && v2.sent) return { ok: true, via: 'trusted-click-retry' };
+    if (replaced(v2)) return replacedResult('trusted-click-retry-verify');
+    if (v2 && v2.sent) return { ok: true, via: 'trusted-click-retry', inputMode };
   }
   // 能读到输入框且内容仍在 → 确实没发出去，如实报失败（此前返回 ok:unverified，
   // 把"填了没提交"当成功，只能等陈旧检测超时兜底——Kimi 超时假象的来源之一）
-  if (v) return { ok: false, error: '发送未生效（内容仍在输入框）' };
-  return { ok: true, via: 'unverified' }; // 仅验证脚本本身失败才兜底放行
+  if (v) {
+    return {
+      ok: false,
+      error: v.valueLength === 0 ? '发送未生效（页面未进入会话）' : '发送未生效（内容仍在输入框）',
+      detail: {
+        inputMode,
+        filled: filled ? { filled: !!filled.filled, length: filled.length } : null,
+        click: click ? { ok: !!click.ok, via: click.via || '', aria: click.aria || '', error: click.error || '' } : null,
+        rect: rect ? { ok: !!rect.ok, x: rect.x, y: rect.y, aria: rect.aria || '', track: rect.track || '', error: rect.error || '' } : null,
+        final: { sent: !!v.sent, valueLength: v.valueLength }
+      }
+    };
+  }
+  return { ok: true, via: 'unverified', inputMode }; // 仅验证脚本本身失败才兜底放行
 }
 
 // 等 webview 刷新后重新就绪（dom-ready 或超时兜底），供"刷新重发"恢复用
@@ -757,6 +929,45 @@ function waitWebviewReady(webview, timeoutMs = 45000) {
     }
     webview.addEventListener('dom-ready', done);
   });
+}
+
+// 输入框就绪探测脚本（异步发送/切回路由后，页面 SPA 可能稍晚才挂出输入框）
+function buildInputReadyScript(adapter) {
+  const sels = JSON.stringify((adapter && adapter.inputSelectors) || []);
+  return `(function () {
+    function vis(el) { if (!el) return false; var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+    var sels = ${sels};
+    for (var i = 0; i < sels.length; i++) {
+      try {
+        var els = document.querySelectorAll(sels[i]);
+        for (var j = 0; j < els.length; j++) if (vis(els[j])) return true;
+      } catch (e) {}
+    }
+    return false;
+  })()`;
+}
+
+// 重载面板入口页并等就绪。MiMo 等 hash 路由站点（#/c → #/chat/<id>）再次
+// loadURL('#/c') 只是同文档 hash 跳转，Chromium 不会触发 dom-ready——旧流程
+// 依赖 waitWebviewReady 会空等 45 秒，期间输入框一直为空、不填值也不发送。
+// 适配器标记 hashRouteReset 时改等 loadURL 完成 + 输入框就绪；其他站点保持
+// 原 dom-ready 等待路径不变。
+async function resetPanelPage(adapter, webview) {
+  let nav = null;
+  try { nav = webview.loadURL(adapter.url); } catch {}
+  if (adapter && adapter.hashRouteReset) {
+    await Promise.race([Promise.resolve(nav).catch(() => {}), sleep(8000)]);
+    await sleep(600); // 等 SPA 路由完成视图切换（实测 MiMo 约 300ms）
+    for (let w = 0; w < 25; w++) {
+      const ready = await execInPanel(webview, buildInputReadyScript(adapter)).catch(() => false);
+      if (ready) break;
+      await sleep(300);
+    }
+    await sleep(600);
+    return;
+  }
+  await waitWebviewReady(webview);
+  await sleep(4000); // 等 SPA 初始化出输入框
 }
 
 // 轻量 Markdown 渲染（先转义 HTML，支持标题/列表/表格/加粗/行内代码/段落）
@@ -839,6 +1050,7 @@ if (typeof module !== 'undefined' && module.exports) {
     buildVerifySentScript,
     buildScrapeScript,
     buildLoginProbeScript,
+    buildInputReadyScript,
     normText,
     cleanReply,
     isChoiceContext,
@@ -849,6 +1061,7 @@ if (typeof module !== 'undefined' && module.exports) {
     sleep,
     sendToPanel,
     waitWebviewReady,
+    resetPanelPage,
     renderMarkdown,
   };
 }

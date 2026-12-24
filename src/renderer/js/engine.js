@@ -64,14 +64,7 @@ async function runSendTask(p, text) {
     // 手动全屏看过（focusPanel 标脏）或本轮已用过的家：照旧重载保上下文干净。
     let skipped = false;
     if (p.pageDirty === false) {
-      const waitReady = `(function () {
-        function vis(el) { if (!el) return false; var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
-        var sels = ${JSON.stringify(p.adapter.inputSelectors)};
-        for (var i = 0; i < sels.length; i++) {
-          try { var els = document.querySelectorAll(sels[i]); for (var j = 0; j < els.length; j++) if (vis(els[j])) return true; } catch (e) {}
-        }
-        return false;
-      })()`;
+      const waitReady = buildInputReadyScript(p.adapter);
       for (let w = 0; w < 30; w++) {
         try { if (await execInPanel(p.webview, waitReady)) { skipped = true; break; } } catch {}
         await sleep(700);
@@ -80,9 +73,7 @@ async function runSendTask(p, text) {
     if (skipped) {
       setStatus(p.statusEl, '页面就绪');
     } else {
-      try { p.webview.loadURL(p.adapter.url).catch(() => {}); } catch {}
-      await waitWebviewReady(p.webview);
-      await sleep(4000); // 等 SPA 初始化出输入框
+      await resetPanelPage(p.adapter, p.webview);
     }
     p.pageDirty = false;
   }
@@ -119,7 +110,10 @@ async function runSendTask(p, text) {
         function ready(b) {
           return !b.disabled && b.getAttribute('aria-disabled') !== 'true' && getComputedStyle(b).cursor !== 'not-allowed';
         }
-        var sels = ${JSON.stringify(p.adapter.sendSelectors || [])};
+        var sels = ${JSON.stringify([
+          ...(p.adapter.sendPrioritySelectors || []),
+          ...(p.adapter.sendSelectors || []),
+        ])};
         // MiMo 等结构定位（按钮无 send 标识）限定在 textarea 容器内找，避免误配侧栏按钮
         if (!sels.length) sels = ['div:has(> div > textarea) button:last-child'];
         for (var i = 0; i < sels.length; i++) {
@@ -179,9 +173,7 @@ async function runSendTask(p, text) {
       p.attachNote = '';
       p.attachDropped = true; // 完成态行上标注「附件未就绪降级纯文本」，不再静默
       diagEvent('attach-dropped', p.adapter.id);
-      try { p.webview.loadURL(p.adapter.url).catch(() => {}); } catch {}
-      await waitWebviewReady(p.webview);
-      await sleep(4000);
+      await resetPanelPage(p.adapter, p.webview);
       res = await sendToPanel(p.adapter, p.webview, text);
     }
     if (res && res.ok) {
@@ -194,12 +186,12 @@ async function runSendTask(p, text) {
         p.rowBodyEl.textContent = '等待回复…';
       }
       if (!roundAborted) setStatus(p.statusEl, '已发送'); // 停止后不改写「已停止」
-      diagEvent('sent', p.adapter.id);
+      diagEvent('sent', `${p.adapter.id} via=${res.via || ''} input=${res.inputMode || ''}${res.restarts ? ` 页面跳转后重发${res.restarts}次` : ''}`);
     } else {
       p.state = 'error';
       p.pageDirty = true;
       const msg = (res && res.error) || '注入失败';
-      diagEvent('send-failed', `${p.adapter.id} ${msg}`);
+      diagEvent('send-failed', `${p.adapter.id} ${msg}${res && res.detail ? ' ' + JSON.stringify(res.detail) : ''}`);
       setStatus(p.statusEl, msg);
       const cat = await detectErrorCategory(p, msg);
       setCardState(p, ERR_LABELS[cat], 'err', cat);
@@ -412,7 +404,7 @@ function diagStart(question) {
 function diagEvent(type, detail) {
   if (!diagCur) return;
   const ev = { t: Date.now() - diagCur.startedAt, type };
-  if (detail !== undefined) ev.detail = String(detail).slice(0, 120);
+  if (detail !== undefined) ev.detail = String(detail).slice(0, 500);
   diagCur.events.push(ev);
 }
 
@@ -549,6 +541,8 @@ async function pollOnce() {
         p.state = 'error';
         p.genStart = null;
         resetChoiceState(p);
+        // 轮询侧的三类错误此前不进诊断时间线，排障时只能看到「已发送」后再无记录
+        diagEvent('stall-timeout', p.adapter.id);
         setStatus(p.statusEl, '抓取超时（页面无进展）');
         setCardState(p, '抓取超时', 'err');
         p.rowBodyEl.className = 'row-body error';
@@ -570,8 +564,9 @@ async function pollOnce() {
     if (res.blocked) {
       p.state = 'error';
       p.genStart = null;
-      resetChoiceState(p);
-      setStatus(p.statusEl, res.blocked + '（需人工）');
+        resetChoiceState(p);
+        diagEvent('blocked', `${p.adapter.id} ${res.blocked}`);
+        setStatus(p.statusEl, res.blocked + '（需人工）');
       setCardState(p, res.blocked, 'err');
       p.rowBodyEl.className = 'row-body error';
       p.rowBodyEl.textContent = '该站点触发了人机验证，点行内「🛡 去验证」或行首家名全屏完成验证后，点行尾 ↻ 重发该家。';
@@ -638,6 +633,7 @@ async function pollOnce() {
         // V5：抓取超时先探页面是否停在登录/验证（风控高发期的典型表现），
         // 是则归为「需人工验证」并给「去验证」入口（I3），否则按超时可重试
         const cat = await detectErrorCategory(p, '未取到本轮回复');
+        diagEvent('stale-timeout', `${p.adapter.id} ${cat}`);
         setCardState(p, ERR_LABELS[cat], 'err', cat);
         setStatus(p.statusEl, cat === 'risk' ? '页面停在登录/验证（风控）' : '未取到本轮回复（超时）');
         p.rowStateEl.title = cat === 'risk'
